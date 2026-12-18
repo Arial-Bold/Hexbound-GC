@@ -1,0 +1,36 @@
+name: Build Hexbound Legends
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get the source code
+        uses: actions/checkout@v5
+
+      - name: Build the .dol
+        run: docker run --rm -v "$PWD:/src" -w /src ghcr.io/extremscorner/libogc2:latest make
+
+      - name: Check the rules against the PC game's own code
+        run: |
+          gcc -O2 -ffp-contract=off -Isource/rules -o /tmp/replay verify/replay.c source/rules/*.c -lm
+          node verify/ref.js 20 100 /tmp/ref.json
+          /tmp/replay /tmp/ref.ev /tmp/c.out
+          node verify/compare.js /tmp/ref.json /tmp/c.out
+
+      - name: Gather files for the SD card
+        run: |
+          mkdir -p package/hexbound
+          cp hexbound.dol package/hexbound/default.dol
+          cp dist/opening.bnr dist/hexbound.dat package/hexbound/
+
+      - name: Upload result
+        uses: actions/upload-artifact@v6
+        with:
+          name: hexbound
+          path: package/
