@@ -1,0 +1,68 @@
+wait 20
+press A
+until lobby 400
+wait 10
+press A
+until draft 400
+wait 10
+snap h_draft
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+press A
+wait 40
+point 500 126
+press A
+wait 40
+point 500 126
+press A
+wait 40
+point 500 126
+press A
+wait 40
+until deploy 6000
+wait 10
+snap h_deploy_board
+press Y
+wait 8
+press A
+wait 20
+snap h_deploy_auto
+press RIGHT
+wait 3
+press A
+until battle 6000
+wait 20
+snap h_orders
+press DOWN
+wait 3
+press DOWN
+wait 3
+press DOWN
+wait 3
+press DOWN
+wait 3
+press A
+wait 150
+snap h_turn
+point 300 250
+wait 10
+snap h_point
+wait 300
+snap h_later
+quit

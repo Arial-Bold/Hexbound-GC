@@ -1,0 +1,27 @@
+wait 20
+snap v_menu
+press DOWN
+wait 3
+press DOWN
+wait 3
+press A
+until draft 4000
+wait 30
+snap v_draft
+until deploy 30000
+wait 40
+snap v_deploy
+until battle 60000
+wait 260
+snap v_battle
+press Z
+wait 30
+snap v_zoom
+press Z
+wait 20
+press L
+wait 40
+snap v_turn
+wait 200
+snap v_later
+quit

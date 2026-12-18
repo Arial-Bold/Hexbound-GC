@@ -1,0 +1,1224 @@
+/* ui.c - see ui.h. A port of Shardscape's GameCube interface (gc_ui.js) to C, for the
+ * native game. The panel is built immediate-mode each frame: a pass to lay it out (and
+ * find the focus and scroll), a pass that runs the chosen control, and a pass to draw. */
+#include "ui.h"
+#include "app.h"
+#include "assets.h"
+#include "audio.h"
+#include "board3d.h"
+#include "dice3d.h"
+#include "game.h"
+#include "game_net.h"
+#include "gfx.h"
+#include "input.h"
+#include "osk.h"
+#include "settings.h"
+#include <gccore.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------ layout */
+static struct { float SW, SH, HINT, CH, BW, BH, PW, PX; bool dock; } L;
+static void layout(void) {
+	bool wide = settings_get().video.widescreen;
+	L.SW = wide ? 854 : 640; L.SH = 480; L.HINT = 40; L.CH = L.SH - L.HINT;
+	L.PW = wide ? 300 : 292; L.PX = L.SW - L.PW; L.dock = wide;
+	L.BW = wide ? L.PX : L.SW; L.BH = L.CH;
+}
+#define PADX 12
+
+/* the System look's colours */
+/* one type scale: caption 12, body 13, title 15, display 20; spacing on a 4-unit scale */
+enum { T_CAP = 12, T_BODY = 13, T_TITLE = 15, T_DISP = 20 };
+enum { SP1 = 4, SP2 = 8, SP3 = 12, SP4 = 16 };
+static const Color COL_TEXT = {238, 241, 246, 255}, COL_SOFT = {201, 210, 238, 255}, COL_DIM = {150, 160, 172, 255}, COL_TITLE = {140, 166, 255, 255};
+static const Color COL_GOLD = {232, 207, 74, 255}, COL_GOLDHI = {255, 244, 150, 255}, COL_GOLDINK = {26, 22, 8, 255}, COL_RULE = {200, 210, 230, 71};
+static const Color COL_EDGE = {215, 225, 240, 153}, COL_DARK = {11, 15, 18, 224}, COL_DANGER = {255, 92, 124, 255}, COL_OK = {95, 227, 154, 255};
+static Color hexc(const char *h, u8 a) { unsigned v = (unsigned)strtoul(h + 1, NULL, 16); return rgba((v >> 16) & 255, (v >> 8) & 255, v & 255, a); }
+static Color seatc(int i) { return hexc(hb_seat_color[(i < 0 ? 0 : i) % 6], 255); }
+
+/* text: the game's strings are UTF-8, the font is the Windows-1252 set */
+static const char *plain(const char *s) {
+	static char buf[4][512]; static int bi; char *o = buf[bi++ & 3]; size_t n = 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p && n < 508;) {
+		if (*p < 0x80) { o[n++] = (char)*p++; continue; }
+		unsigned c = 0; int len = 0;
+		if ((*p & 0xe0) == 0xc0) { c = *p & 31; len = 1; } else if ((*p & 0xf0) == 0xe0) { c = *p & 15; len = 2; } else if ((*p & 0xf8) == 0xf0) { c = *p & 7; len = 3; } else { p++; continue; }
+		p++; for (int i = 0; i < len && *p; i++) c = c << 6 | (*p++ & 63);
+		if (c >= 0xa0 && c <= 0xff) o[n++] = (char)c;
+		else if (c == 0x2019 || c == 0x2018) o[n++] = '\'';
+		else if (c == 0x201c || c == 0x201d) o[n++] = '"';
+		else if (c == 0x2014 || c == 0x2013) o[n++] = '-';
+		else if (c == 0x2026) o[n++] = (char)0x85;
+		else if (c == 0x2192) { o[n++] = '-'; o[n++] = '>'; }
+		else if (c == 0x00b7) o[n++] = (char)0xb7;
+		else if (c == 0x2022) o[n++] = (char)0x95;
+	}
+	o[n] = 0; return o;
+}
+static float tw(const char *s, float size) { return gfx_text_width(plain(s), size); }
+/* JavaScript-style text: x, the baseline, left/centre/right */
+static void txt(const char *s, float x, float base, float size, Color c, int align, float maxw) { gfx_text(x, base - size * .36f, plain(s), size, c, align, maxw); }
+static int wrap(const char *s, float width, float size, char lines[][160], int max) {
+	int n = 0; const char *p = plain(s);
+	char cur[160] = ""; char word[160];
+	while (*p && n < max) {
+		int wl = 0; while (*p == ' ') p++;
+		while (*p && *p != ' ' && wl < 158) word[wl++] = *p++;
+		word[wl] = 0; if (!wl) break;
+		char test[320]; snprintf(test, sizeof test, "%s%s%s", cur, cur[0] ? " " : "", word);
+		if (cur[0] && gfx_text_width(test, size) > width) { snprintf(lines[n++], 160, "%s", cur); snprintf(cur, sizeof cur, "%s", word); }
+		else snprintf(cur, sizeof cur, "%.159s", test);
+	}
+	if (cur[0] && n < max) snprintf(lines[n++], 160, "%s", cur);
+	return n;
+}
+static void box(float x, float y, float w, float h, Color fill, Color stroke, float r, float lw) {
+	if (fill.a) gfx_rrect_v(x, y, w, h, r, fill, fill);
+	if (stroke.a) gfx_outline(x, y, w, h, r, lw, stroke);
+}
+static void gold_fill(float x, float y, float w, float h) { gfx_rrect_v(x, y, w, h, 2, COL_GOLDHI, COL_GOLD); gfx_outline(x, y, w, h, 2, 1, rgba(106, 90, 16, 230)); }
+static void chip(float x, float y, float w, float h) { box(x, y, w, h, rgba(14, 22, 26, 219), rgba(200, 208, 220, 115), h / 2, 1); }
+/* the character's portrait (rendered from its miniature, as the PC game ships them) on a
+ * plate in its colour; a letter when there's no picture */
+static void portrait(float x, float y, float r, int card, int owner) {
+	const HbCard *c = &hb_cards[card];
+	float w = r * 2, h = r * 2;
+	if (owner >= 0) gfx_rrect_v(x - r - 2, y - r - 2, w + 4, h + 4, 5, seatc(owner), seatc(owner));
+	gfx_rrect_v(x - r, y - r, w, h, 4, hexc(c->c, 255), color_alpha(hexc(c->c, 255), .55f));
+	GXTexObj t;
+	if (portrait_tex(card, &t)) {
+		/* 64 x 76: fit its height, show the middle, the feet on the plate's floor */
+		float ih = h * 1.18f, iw = ih * 64 / 76.f;
+		gfx_scissor(x - r, y - r, w, h);
+		gfx_image(&t, x - iw / 2, y + r - ih, iw, ih, rgba(255, 255, 255, 255), 0, 0, 1, 1);
+		gfx_scissor_off();
+	} else { char l[2] = { c->n[0], 0 }; gfx_text(x, y, l, r * 1.05f, rgba(255, 255, 255, 255), 1, 0); }
+	gfx_outline(x - r, y - r, w, h, 4, 1, rgba(255, 255, 255, 60));
+}
+
+/* ------------------------------------------------------------ state of the interface */
+enum { SCR_MENU, SCR_NEWGAME, SCR_ONLINE, SCR_ROSTER, SCR_RULES, SCR_GAME };
+enum { F_PANEL, F_BOARD };
+enum { IME_NONE, IME_NAME, IME_SEARCH, IME_ADDR, IME_CODE, IME_JOINCODE };
+static struct {
+	int screen, focus;
+	float scroll, contentH;
+	char focusKey[32];
+	HKey cur;
+	int detail;
+	bool menuOpen; int menuIdx;
+	bool drawerOpen; float drawer;
+	bool pointer, pointerOnBoard, hover; float px, py;
+	struct { bool on, moved; float sx, sy, panx, pany, scroll; int area; } touch;
+	bool dragScroll;
+	char sel[HB_IDLEN], deploySel[HB_IDLEN];
+	struct { int seat, round; int16_t o[4]; } ord;
+	int filter, sort; char q[32];
+	struct { int n, b, r, map, dice, order; int8_t seats[6]; } off;
+	bool showDiff, settings, quit;
+	int ime;
+	u32 prevButtons; float rep[8];
+	char phaseKey[64];
+	float yawT, pitchT;
+	char edit_tool[8]; int edit_terr, edit_seat, edit_struct;
+	char bot_speed[8];
+} vs;
+static const HbState *S;   /* the interface's copy of the game, or NULL */
+static float NOW;
+
+/* ------------------------------------------------------------ the immediate-mode panel */
+typedef struct { char key[32]; float x, y, w, h; bool disabled, sel, pref; int row, card; } Item;
+#define MAXITEMS 400
+static Item items[MAXITEMS]; static int nitems;
+static float PY;
+enum { P_LAYOUT, P_ACT, P_DRAW };
+static int pass;
+static char act_key[32]; static int act_dir; static bool act_pending;
+static float X0(void) { return L.PX + PADX; }
+static float IW(void) { return L.PW - 2 * PADX; }
+static float panelX(void) { return L.dock ? L.PX : L.SW - L.PW * vs.drawer; }
+static float OFF(void) { return panelX() - L.PX; }
+static bool vis(float y, float h) { float s = y - vs.scroll; return s + h > 0 && s < L.CH; }
+static float sy(float y) { return y - vs.scroll; }
+static bool focusOn(const char *key) { return vs.focus == F_PANEL && !strcmp(vs.focusKey, key); }
+static Item *add_item(const char *key, float h, bool disabled) {
+	if (nitems >= MAXITEMS) { static Item dummy; return &dummy; }
+	Item *it = &items[nitems++]; memset(it, 0, sizeof *it);
+	snprintf(it->key, sizeof it->key, "%s", key); it->x = X0(); it->y = PY; it->w = IW(); it->h = h; it->disabled = disabled; it->card = -1;
+	return it;
+}
+static bool fired(const char *key, int *dir) {
+	if (pass != P_ACT || !act_pending || strcmp(act_key, key)) return false;
+	act_pending = false; if (dir) *dir = act_dir;
+	return true;
+}
+static bool D(void) { return pass == P_DRAW; }
+static void pHead(const char *s) {
+	PY += SP3;
+	if (D() && vis(PY, 20)) {
+		txt(s, X0() + OFF(), sy(PY + 12), T_CAP, COL_TITLE, 0, IW());
+		gfx_rect(X0() + OFF(), sy(PY + 18), IW(), 1, COL_RULE);
+	}
+	PY += 24;
+}
+static void pText(const char *s, float size, Color c) {
+	char lines[24][160]; int n = wrap(s, IW(), size, lines, 24);
+	for (int i = 0; i < n; i++) { if (D() && vis(PY, size + 6)) txt(lines[i], X0() + OFF(), sy(PY + size), size, c, 0, 0); PY += roundf(size * 1.38f); }
+}
+static char banner_text[160]; static Color banner_col; static bool banner_set;
+static void pBanner(const char *s, Color c) {
+	if (!banner_set) { snprintf(banner_text, sizeof banner_text, "%s", s); banner_col = c; banner_set = true; }
+	char lines[6][160]; int n = wrap(s, IW() - 30, 13, lines, 6); float h = 14 + n * 18;
+	if (D() && vis(PY, h)) {
+		float x = X0() + OFF(), y = sy(PY);
+		gfx_desc_bar(x, y, IW(), h);
+		gfx_circle(x + 13, y + h / 2, 5, c);
+		for (int i = 0; i < n; i++) txt(lines[i], x + 25, y + 20 + i * 18, 13, rgba(236, 235, 255, 255), 0, 0);
+	}
+	PY += h + SP2;
+}
+typedef struct { bool primary, disabled, on, pref; float x, w, h; int row; } BOpt;
+static bool pButtonO(const char *key, const char *label, BOpt o) {
+	float h = o.h ? o.h : 30;
+	Item *it = add_item(key, h, o.disabled);
+	if (o.w) { it->x = o.x; it->w = o.w; }
+	it->row = o.row; it->pref = o.pref || (o.primary && !o.disabled);
+	if (D() && vis(it->y, h)) {
+		bool f = focusOn(key); float x = it->x + OFF(), y = sy(it->y);
+		if (o.primary && !o.disabled) gold_fill(x, y, it->w, h); else gfx_frost(x, y, it->w, h);
+		if (o.on && !f) box(x + .5f, y + .5f, it->w - 1, h - 1, rgba(0, 0, 0, 0), COL_GOLD, 2, 2);
+		if (f) gfx_gold_ring(x, y, it->w, h);
+		txt(label, x + it->w / 2, y + h / 2 + 5, 13, o.disabled ? COL_DIM : o.primary ? COL_GOLDINK : COL_TEXT, 1, it->w - 14);
+	}
+	if (!o.row) PY += h + SP2;
+	return !o.disabled && fired(key, NULL);
+}
+static bool pButton(const char *key, const char *label) { BOpt o = {0}; return pButtonO(key, label, o); }
+static bool pPrimary(const char *key, const char *label, bool primary) { BOpt o = {0}; o.primary = primary; return pButtonO(key, label, o); }
+/* a row of buttons: returns which one fired, or -1 */
+static int pRow(int n, const char *const *keys, const char *const *labels, const bool *primary, const bool *disabled) {
+	float gap = SP2, w = (IW() - gap * (n - 1)) / n, y0 = PY; int row = (int)y0 + 1, hit = -1;
+	for (int i = 0; i < n; i++) {
+		PY = y0; BOpt o = {0}; o.x = X0() + i * (w + gap); o.w = w; o.row = row; o.h = 28;
+		o.primary = primary && primary[i]; o.disabled = disabled && disabled[i];
+		if (pButtonO(keys[i], labels[i], o)) hit = i;
+	}
+	PY = y0 + 28 + SP2;
+	return hit;
+}
+/* left/right through a list of choices: returns the new index, or -1 */
+static int pSelect(const char *key, const char *label, const char *const *opts, int nopts, int idx, bool disabled) {
+	float h = 30; Item *it = add_item(key, h, disabled); it->sel = true;
+	if (idx < 0) idx = 0;
+	if (D() && vis(it->y, h)) {
+		bool f = focusOn(key); float x = X0() + OFF(), y = sy(it->y), w = IW();
+		gfx_frost(x, y, w, h); if (f) gfx_gold_ring(x, y, w, h);
+		float lw = fminf(tw(label, 12) + 6, w * .46f);
+		txt(label, x + 10, y + 20, 12, COL_SOFT, 0, w * .46f);
+		Color ac = disabled ? COL_DIM : f ? COL_TEXT : rgba(201, 210, 238, 140);
+		float ax = x + lw + 14, bx = x + w - 10, cy = y + h / 2;
+		gfx_tri(ax, cy, ax + 7, cy - 5.5f, ax + 7, cy + 5.5f, ac);
+		gfx_tri(bx, cy, bx - 7, cy - 5.5f, bx - 7, cy + 5.5f, ac);
+		txt(nopts ? opts[idx % nopts] : "", (ax + 7 + bx - 7) / 2, y + 20, 13, disabled ? COL_DIM : COL_TEXT, 1, bx - ax - 26);
+	}
+	PY += h + SP2;
+	int dir;
+	if (!disabled && nopts && fired(key, &dir)) return ((idx + (dir ? dir : 1)) % nopts + nopts) % nopts;
+	return -1;
+}
+static char *statLine(int card, char *b, size_t n) {
+	const HbCard *c = &hb_cards[card];
+	snprintf(b, n, "Life %d  Mv %d  Rng %d  Atk %d  Def %d  Ht %d", c->hp, c->mv, c->rg, c->at, c->df, c->figh);
+	return b;
+}
+typedef struct { bool sel, dim, pref, act; int owner; const char *tag; } COpt;
+static bool pCard(const char *key, int card, COpt o) {
+	float h = 44; Item *it = add_item(key, h, false); it->card = card; it->pref = o.pref;
+	const HbCard *c = &hb_cards[card];
+	if (D() && vis(it->y, h)) {
+		bool f = focusOn(key); float x = X0() + OFF(), y = sy(it->y), w = IW();
+		gfx_frost(x, y, w, h);
+		if (o.sel && !f) box(x + .5f, y + .5f, w - 1, h - 1, rgba(0, 0, 0, 0), COL_GOLD, 2, 2);
+		if (f) gfx_gold_ring(x, y, w, h);
+		portrait(x + 21, y + 22, 16, card, o.owner);
+		Color tc = o.dim ? COL_DIM : COL_TEXT;
+		txt(c->n, x + 44, y + 19, T_BODY, tc, 0, w - 100);
+		char sub[200];
+		if (o.tag) snprintf(sub, sizeof sub, "%s", o.tag);
+		else {
+			size_t l = (size_t)snprintf(sub, sizeof sub, "%s", c->kind == 0 ? "Hero" : c->kind == 1 ? "Squad" : "Base");
+			if (c->f > 1) l += (size_t)snprintf(sub + l, sizeof sub - l, " of %d", c->f);
+			for (int i = 0; i < c->nab && l < sizeof sub; i++) l += (size_t)snprintf(sub + l, sizeof sub - l, "%s%s", i ? ", " : " - ", hb_abil[c->ab[i]].name);
+		}
+		txt(sub, x + 44, y + 36, T_CAP, o.tag ? (o.owner >= 0 ? seatc(o.owner) : COL_GOLD) : (o.dim ? COL_DIM : COL_SOFT), 0, w - 54);
+		char p[8]; snprintf(p, sizeof p, "%d", c->p); txt(p, x + w - 10, y + 19, 13, o.dim ? COL_DIM : COL_GOLD, 2, 0);
+	}
+	PY += h + SP1;
+	return fired(key, NULL);
+}
+static void pSeatRow(int i, const char *right, bool active) {
+	float h = 26;
+	if (D() && vis(PY, h)) {
+		float x = X0() + OFF(), w = IW(), y = sy(PY);
+		box(x, y, w, h, COL_DARK, active ? COL_GOLD : rgba(200, 208, 220, 77), 2, active ? 1.5f : 1);
+		gfx_circle(x + 13, y + h / 2, 5, seatc(i));
+		char nm[120]; snprintf(nm, sizeof nm, "%s%s", seatName(S, i), S->seats[i].present && !game_local() && !strcmp(S->seats[i].id, hb.myId) ? " (you)" : "");
+		txt(nm, x + 25, y + 17, T_CAP, COL_TEXT, 0, w - 124);
+		if (right && *right) txt(right, x + w - 9, y + 17, T_CAP, COL_SOFT, 2, 0);
+	}
+	PY += h + 4;
+}
+static void die_icon(float x, float y, int f) {
+	box(x, y, 16, 16, f == 0 ? rgba(240, 217, 210, 255) : f == 1 ? rgba(214, 227, 242, 255) : rgba(239, 230, 207, 255), rgba(0, 0, 0, 0), 3, 0);
+	if (f == 0) { gfx_circle(x + 8, y + 7, 4, rgba(156, 36, 20, 255)); gfx_rect(x + 5.5f, y + 10, 5, 3.5f, rgba(156, 36, 20, 255)); }
+	else if (f == 1) { gfx_rect(x + 4, y + 3.5f, 8, 4.5f, rgba(31, 79, 136, 255)); gfx_tri(x + 4, y + 8, x + 12, y + 8, x + 8, y + 13, rgba(31, 79, 136, 255)); }
+}
+static void pDice(void) {
+	if (!S || !S->has_roll || !S->roll.present) return;
+	char h[200]; snprintf(h, sizeof h, "Last roll - %s", S->roll.t); pHead(h);
+	for (int i = 0; i < S->roll.nrows; i++) {
+		const RollRow *r = &S->roll.rows[i];
+		float hh = 26 + (r->a.n > 0 || r->d.n > 0 ? 20 : 0);
+		if (D() && vis(PY, hh)) {
+			float x0 = X0() + OFF(), w = IW(); box(x0, sy(PY), w, hh, COL_DARK, rgba(200, 208, 220, 77), 2, 1);
+			txt(r->l, x0 + 8, sy(PY) + 17, T_CAP, COL_TEXT, 0, w - 128); txt(r->res, x0 + w - 8, sy(PY) + 17, T_CAP, COL_GOLD, 2, 104);
+			float x = x0 + 8, y = sy(PY) + 23;
+			for (int k = 0; k < r->a.n; k++) { die_icon(x, y, r->a.f[k]); x += 19; }
+			if (r->a.n) x += 9;
+			for (int k = 0; k < r->d.n; k++) { die_icon(x, y, r->d.f[k]); x += 19; }
+			if (r->blink) die_icon(x, y, 1);
+		}
+		PY += hh + 4;
+	}
+}
+static void pLog(int n) {
+	if (!S || !S->nlog) return;
+	pHead("Battle log");
+	for (int i = 0; i < S->nlog && i < n; i++) pText(S->log[i], T_CAP, COL_SOFT);
+}
+
+/* ------------------------------------------------------------ helpers on the game */
+static bool ctl(int seat) { return game_ctl(seat); }
+static int unit_idx(const char *id) { return id && id[0] && S ? unit_by_id(S, id) : -1; }
+static void post(GameAction *a) { game_post(a); }
+static void goScreen(int s) { vs.screen = s; vs.scroll = 0; vs.focusKey[0] = 0; vs.focus = F_PANEL; vs.drawerOpen = true; }
+static bool panelOpenScreen(void) { return !S || vs.screen != SCR_GAME; }
+static void setFocus(int f) { bool drawer = f == F_PANEL; if (vs.focus == f && (L.dock || vs.drawerOpen == drawer)) return; vs.focus = f; if (!L.dock) vs.drawerOpen = drawer; }
+static float boardRight(void) { return L.dock ? L.BW : (vs.drawerOpen ? L.SW - L.PW : L.SW); }
+static void toast(const char *m) { game_toast_set(m); }
+static void endMyTurn(void) {
+	if (!(S && S->phase == PH_BATTLE && S->turn.stage != ST_ORDERS && S->turn.stage != ST_INIT && ctl(S->turn.seat))) return;
+	vs.sel[0] = 0; vs.detail = -1;
+	GameAction a = { .type = GA_END }; post(&a);
+}
+static void leaveGame(void) { GameAction a = { .type = GA_LEAVE }; post(&a); goScreen(SCR_MENU); board_cam_reset(); }
+
+/* ------------------------------------------------------------ screens */
+static const char *LEVEL_OPTS[6] = {"Human", "Bot Beginner", "Bot Easy", "Bot Normal", "Bot Hard", "Bot Brutal"};
+static const char *SIZE_OPTS[5] = {"Auto", "Standard (271)", "Large (397)", "Huge (631)", "Epic (1027)"};
+static const int SIZE_R[5] = {0, 9, 11, 14, 18};
+static const char *BUDGET_OPTS[5] = {"300 pts", "400 pts", "500 pts", "700 pts", "1000 pts"};
+static const int BUDGETS[5] = {300, 400, 500, 700, 1000};
+static int idx_of(const int *a, int n, int v) { for (int i = 0; i < n; i++) if (a[i] == v) return i; return 0; }
+static void new_offline(bool watch) {
+	GameAction a = { .type = GA_NEW_LOCAL };
+	a.n = vs.off.n; a.budget = vs.off.b; a.R = vs.off.r; a.manual = vs.off.dice == 0; a.fixed = vs.off.order == 0; a.map = vs.off.map - 1;
+	for (int i = 0; i < a.n; i++) a.lv[i] = watch && vs.off.seats[i] == LV_NONE ? LV_NORMAL : vs.off.seats[i];
+	post(&a);
+	goScreen(SCR_GAME);
+	board_cam_reset();
+}
+/* the main menu: one thing to do first, two others, the rest in the START menu */
+static void screenMenu(void) {
+	PY = SP2;
+	pHead("Play");
+	if (game_has_save()) {
+		if (pPrimary("cont", "Continue your game", true)) { GameAction a = { .type = GA_CONTINUE }; post(&a); goScreen(SCR_GAME); }
+		if (pButton("newg", "New game")) goScreen(SCR_NEWGAME);
+	} else if (pPrimary("newg", "New game", true)) goScreen(SCR_NEWGAME);
+	if (pButton("online", "Play online")) goScreen(SCR_ONLINE);
+	if (pButton("watch", "Watch bots battle")) { game_set_paused(false); new_offline(true); }
+	pHead("Learn");
+	static const char *rk[2] = {"roster", "rules"}, *rl[2] = {"Characters", "How to play"};
+	int r = pRow(2, rk, rl, NULL, NULL);
+	if (r == 0) goScreen(SCR_ROSTER);
+	if (r == 1) goScreen(SCR_RULES);
+	pText("Settings and Exit to Launcher are in the START menu.", T_CAP, COL_DIM);
+}
+/* a new game on this GameCube: the form, then Start */
+static void screenNewGame(void) {
+	PY = SP2;
+	BOpt bo = {0};
+	if (pButtonO("back", "Back", bo)) goScreen(SCR_MENU);
+	pHead("New game");
+	char nm[64]; snprintf(nm, sizeof nm, "Your name: %s", game_name()[0] ? game_name() : "Player 1");
+	if (pButton("name", nm)) { vs.ime = IME_NAME; osk_open("Your name", game_name(), 20, 0); }
+	{ const char *o[5] = {"2 players", "3 players", "4 players", "5 players", "6 players"}; int v = pSelect("offN", "Players", o, 5, vs.off.n - 2, false); if (v >= 0) vs.off.n = v + 2; }
+	for (int i = 0; i < vs.off.n; i++) {
+		char k[8], lab[16]; snprintf(k, sizeof k, "seat%d", i); snprintf(lab, sizeof lab, "Seat %d", i + 1);
+		int v = pSelect(k, lab, LEVEL_OPTS, 6, vs.off.seats[i] + 1, false); if (v >= 0) vs.off.seats[i] = (int8_t)(v - 1);
+	}
+	{ int v = pSelect("offB", "Points", BUDGET_OPTS, 5, idx_of(BUDGETS, 5, vs.off.b), false); if (v >= 0) vs.off.b = BUDGETS[v]; }
+	{
+		const char *maps[HB_NPREBUILT + 1]; maps[0] = "Random";
+		for (int i = 0; i < HB_NPREBUILT; i++) maps[i + 1] = hb_prebuilt_info[i].name;
+		int v = pSelect("offM", "Battlefield", maps, HB_NPREBUILT + 1, vs.off.map, false); if (v >= 0) vs.off.map = v;
+	}
+	{ int v = pSelect("offR", "Board", SIZE_OPTS, 5, idx_of(SIZE_R, 5, vs.off.r), false); if (v >= 0) vs.off.r = SIZE_R[v]; }
+	{ const char *o[2] = {"Roll them yourself", "Rolled for you"}; int v = pSelect("offD", "Dice", o, 2, vs.off.dice, false); if (v >= 0) vs.off.dice = v; }
+	{ const char *o[2] = {"Fixed", "Roll for initiative"}; int v = pSelect("offO", "Turn order", o, 2, vs.off.order, false); if (v >= 0) vs.off.order = v; }
+	PY += SP1;
+	if (pPrimary("startOff", "Start game", true)) new_offline(false);
+}
+/* online: host here, or join a PC, Mac or GameCube on this network */
+static void screenOnline(void) {
+	NetInfo ni; onl_info(&ni);
+	PY = SP2;
+	BOpt bo = {0};
+	if (pButtonO("back", "Back", bo)) goScreen(SCR_MENU);
+	pHead("Play online");
+	char nm[64]; snprintf(nm, sizeof nm, "Your name: %s", game_name()[0] ? game_name() : "choose one");
+	if (pButton("name", nm)) { vs.ime = IME_NAME; osk_open("Your name", game_name(), 20, 0); }
+	if (ni.mode == NETM_OFF || !ni.open) {
+		if (ni.mode == NETM_CLIENT) { char b[120]; snprintf(b, sizeof b, "Connecting to %s...", ni.addr); pBanner(b, COL_GOLD); }
+		if (pPrimary("host", "Host a game here", ni.mode == NETM_OFF)) { GameAction a = { .type = GA_NET_HOST }; post(&a); }
+		if (pButton("code", ni.finding ? "Looking for the room..." : "Join with a room code")) { vs.ime = IME_JOINCODE; osk_open("Room code", "", 8, 0); }
+		if (pButton("addr", "Join by the host's address")) { vs.ime = IME_ADDR; osk_open("The host's address (as 192.168.1.20)", "", 40, 2); }
+		pText(ni.ip[0] ? "Play with PCs, Macs and GameCubes on your network." : "The network adapter isn't connected yet. Check its cable, then try again.", T_CAP, COL_DIM);
+		return;
+	}
+	char b[160];
+	if (ni.mode == NETM_HOST) snprintf(b, sizeof b, "Hosting at %s%s", ni.addr, ni.players ? "" : " - friends join with a room code");
+	else snprintf(b, sizeof b, "Connected to %s", ni.addr);
+	pBanner(b, COL_OK);
+	if (pPrimary("create", "Create a game", true)) {
+		GameAction a = { .type = GA_NET_CREATE, .n = vs.off.n, .budget = vs.off.b, .R = vs.off.r };
+		post(&a); goScreen(SCR_GAME);
+	}
+	{ const char *o[5] = {"2 players", "3 players", "4 players", "5 players", "6 players"}; int v = pSelect("offN", "Players", o, 5, vs.off.n - 2, false); if (v >= 0) vs.off.n = v + 2; }
+	{ int v = pSelect("offB", "Points", BUDGET_OPTS, 5, idx_of(BUDGETS, 5, vs.off.b), false); if (v >= 0) vs.off.b = BUDGETS[v]; }
+	if (pButton("code", "Join with a room code")) { vs.ime = IME_CODE; osk_open("Room code", "", 8, 0); }
+	pHead(ni.ngames ? "Games here" : "No games here yet");
+	for (int i = 0; i < ni.ngames; i++) {
+		char k[16], lab[96]; snprintf(k, sizeof k, "g%s", ni.games[i].code);
+		snprintf(lab, sizeof lab, "%s - %s - %d of %d seats", ni.games[i].code, ni.games[i].phase, ni.games[i].taken, ni.games[i].n);
+		if (pButton(k, lab)) { GameAction a = { .type = GA_NET_JOIN }; snprintf(a.text, sizeof a.text, "%s", ni.games[i].code); post(&a); goScreen(SCR_GAME); }
+	}
+	PY += SP1;
+	if (pButton("off", ni.mode == NETM_HOST ? "Stop hosting" : "Disconnect")) { GameAction a = { .type = GA_NET_OFF }; post(&a); }
+}
+static bool card_matches(int c, int left) {
+	const HbCard *k = &hb_cards[c];
+	switch (vs.filter) {
+	case 1: if (k->kind != 0) return false; break; case 2: if (k->kind != 1) return false; break;
+	case 3: if (!cardHas(c, AB_FLY)) return false; break; case 4: if (k->rg <= 1) return false; break;
+	case 5: if (left >= 0 && k->p > left) return false; break;
+	}
+	if (vs.q[0]) {
+		char hay[600]; size_t l = (size_t)snprintf(hay, sizeof hay, "%s %s %s", k->n, k->t, k->kind == 0 ? "hero" : "squad");
+		for (int i = 0; i < k->nab && l < sizeof hay; i++) l += (size_t)snprintf(hay + l, sizeof hay - l, " %s", hb_abil[k->ab[i]].name);
+		for (char *p = hay; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+		char q[32]; snprintf(q, sizeof q, "%s", vs.q); for (char *p = q; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+		if (!strstr(hay, q)) return false;
+	}
+	return true;
+}
+static int sorted_cards(int *out, int left) {
+	int n = 0;
+	for (int c = 0; c < HB_NCARDS; c++) if (card_matches(c, left)) out[n++] = c;
+	for (int i = 1; i < n; i++) for (int j = i; j > 0; j--) {
+		int a = out[j - 1], b = out[j];
+		bool swap = vs.sort == 1 ? hb_cards[a].p < hb_cards[b].p : strcasecmp(hb_cards[a].n, hb_cards[b].n) > 0;
+		if (!swap) break; out[j - 1] = b; out[j] = a;
+	}
+	return n;
+}
+static void pFilters(bool draft) {
+	const char *o[6] = {"All", "Heroes", "Squads", "Flyers", "Ranged", "Affordable"};
+	int v = pSelect("flt", "Show", o, draft ? 6 : 5, vs.filter, false); if (v >= 0) vs.filter = v;
+	const char *so[2] = {"By name", "By points"};
+	v = pSelect("srt", "Sort", so, 2, vs.sort, false); if (v >= 0) vs.sort = v;
+	char b[64]; if (vs.q[0]) snprintf(b, sizeof b, "Search: %s (change)", vs.q); else snprintf(b, sizeof b, "Search name or ability");
+	if (pButton("q", b)) { vs.ime = IME_SEARCH; osk_open("Search characters", vs.q, 24, 0); }
+}
+static void screenRoster(void) {
+	PY = 10;
+	if (pButton("back", "Back")) goScreen(S ? SCR_GAME : SCR_MENU);
+	char h[48]; snprintf(h, sizeof h, "%d characters", HB_NCARDS); pHead(h);
+	pFilters(false);
+	static int list[HB_NCARDS]; int n = sorted_cards(list, -1);
+	for (int i = 0; i < n; i++) { char k[24]; snprintf(k, sizeof k, "c%s", hb_cards[list[i]].id); COpt o = { .owner = -1 }; if (pCard(k, list[i], o)) vs.detail = list[i]; }
+}
+static void screenRules(void) {
+	PY = 10;
+	if (pButton("back", "Back")) goScreen(S ? SCR_GAME : SCR_MENU);
+	static const char *R_[][2] = {
+		{"Build", "The host shapes the battlefield and marks start zones. Trees and walls block movement and sight. Water ends movement; lava ends it and burns. Sand and snow cost 1 extra move, swamp 2; roads cost half. Ice gives -1 defense, castle stone +1 defense, power shards +1 attack."},
+		{"Structures", "Ruins give +1 defense, a tower gives +1 range, a shrine heals a wound at the end of each turn, and a bridge lets figures cross water."},
+		{"Draft", "Snake draft from one shared roster: every character can be drafted once. Stay within your points, or stop early."},
+		{"Order markers", "Each round every player secretly places markers 1, 2 and 3 (and a decoy X) on their army cards. One card can carry several."},
+		{"Turns", "Players take the turn marked 1, then 2, then 3, in turn order (fixed, or by a d20 initiative roll). The marked card moves its figures, then attacks. A marker on a destroyed card is a lost turn."},
+		{"Moving", "Each space costs 1, plus 1 per level climbed. A figure can climb a ledge up to its Height. Dropping its Height or more is a fall. Leaving an adjacent enemy gives it a 1-die attack."},
+		{"Combat", "Dice show 3 skulls, 2 shields, 1 blank. Attacker counts skulls, defender counts shields; each extra skull is a wound. Standing higher gives +1 die."},
+		{"Winning", "Be the last army standing (a 40-round limit decides by surviving points)."},
+		{"Controls", "The Control Stick moves the pointer and A clicks: select, move and attack on the board, or choose in the panel. Hold A and move to drag the board or scroll the panel. B cancels, X ends your turn (lowers terrain in the editor), Y opens the panel. L and R turn the battlefield, the C-Stick tilts and turns it, Z zooms. The + Control Pad steps the cursor hex by hex. START opens the menu."},
+	};
+	for (unsigned i = 0; i < sizeof R_ / sizeof R_[0]; i++) { pHead(R_[i][0]); pText(R_[i][1], 12, COL_TEXT); }
+}
+static int owner_of(int card) { for (int s = 0; s < HB_MAXP; s++) for (int j = 0; j < S->narmy[s]; j++) if (S->army[s][j] == card) return s; return -1; }
+static void screenGame(void) {
+	int ph = S->phase; PY = 10;
+	if (ph == PH_LOBBY || ph == PH_MAP) {
+		if (game_local()) pBanner(ph == PH_LOBBY ? "Game on this GameCube" : "Battlefield editor", COL_GOLD);
+		else {
+			char b[96]; snprintf(b, sizeof b, "Room %s", S->code); pBanner(b, COL_GOLD);
+			NetInfo ni; onl_info(&ni);
+			char t[160]; snprintf(t, sizeof t, ni.mode == NETM_HOST ? "Friends join with this room code, or by this GameCube's address, %s." : "Waiting for everyone to take a seat.", ni.addr);
+			pText(t, T_CAP, COL_SOFT);
+			bool seated = false; for (int i = 0; i < S->n; i++) if (S->seats[i].present && !strcmp(S->seats[i].id, hb.myId)) seated = true;
+			if (!seated) for (int i = 0; i < S->n; i++) if (!S->seats[i].present) {
+				char k[12], l[32]; snprintf(k, sizeof k, "take%d", i); snprintf(l, sizeof l, "Take seat %d", i + 1);
+				if (pPrimary(k, l, true)) { GameAction a = { .type = GA_NET_SEAT, .seat = i }; post(&a); }
+			}
+			if (ph == PH_LOBBY && !game_is_host()) pText("The host picks the battlefield and starts the draft.", T_CAP, COL_DIM);
+		}
+		if (game_is_host()) {
+			if (ph == PH_MAP) {
+				pText("Move the cursor on the board and press A to build, X to lower.", 12, COL_SOFT);
+				const char *tools[5] = {"Raise", "Lower", "Repaint", "Start zone", "Structure"}; static const char *tk[5] = {"raise", "lower", "paint", "zone", "struct"};
+				int ti = 0; for (int i = 0; i < 5; i++) if (!strcmp(vs.edit_tool, tk[i])) ti = i;
+				int v = pSelect("tool", "Tool", tools, 5, ti, false); if (v >= 0) snprintf(vs.edit_tool, sizeof vs.edit_tool, "%s", tk[v]);
+				if (!strcmp(vs.edit_tool, "zone")) { const char *o[HB_MAXP]; for (int i = 0; i < S->n; i++) o[i] = seatName(S, i); v = pSelect("zs", "Zone for", o, S->n, vs.edit_seat, false); if (v >= 0) vs.edit_seat = v; }
+				else if (!strcmp(vs.edit_tool, "struct")) { const char *o[5]; for (int i = 0; i < 5; i++) o[i] = hb_struct_info[i].name; v = pSelect("st", "Structure", o, 5, vs.edit_struct, false); if (v >= 0) vs.edit_struct = v; }
+				else { const char *o[13]; for (int i = 0; i < 12; i++) o[i] = hb_terr[i].name; o[12] = "Tree"; v = pSelect("terr", "Terrain", o, 13, vs.edit_terr, false); if (v >= 0) vs.edit_terr = v; }
+			}
+			static const char *kinds[8] = {"choose...", "Rolling Hills", "Lava Rift", "Twin Isles", "Frozen Peaks", "Swamp Delta", "Castle Siege", "Open Field"};
+			static const char *kk[8] = {"", "hills", "lava", "islands", "frozen", "swamp", "castle", "flat"};
+			int v = pSelect("gen", "New layout", kinds, 8, 0, false);
+			if (v > 0) { GameAction a = { .type = GA_GENMAP }; snprintf(a.text, sizeof a.text, "%s", kk[v]); post(&a); }
+			v = pSelect("bsz", "Board size", SIZE_OPTS + 1, 4, idx_of(SIZE_R + 1, 4, S->R), false);
+			if (v >= 0) { GameAction a = { .type = GA_BOARDSIZE, .a = SIZE_R[v + 1] }; post(&a); board_cam_reset(); }
+			static const char *rk[2] = {"autoZ", "clr"}, *rl[2] = {"Auto zones", "Clear"};
+			int r = pRow(2, rk, rl, NULL, NULL);
+			if (r == 0) { GameAction a = { .type = GA_AUTOZONES }; post(&a); }
+			if (r == 1) { GameAction a = { .type = GA_CLEARMAP }; post(&a); }
+			if (ph == PH_LOBBY && pButton("toMap", "Edit the battlefield")) { GameAction a = { .type = GA_NEWMAP }; post(&a); }
+			if (pPrimary("toDraft", "Lock map and start draft", true)) { GameAction a = { .type = GA_TODRAFT }; post(&a); }
+		}
+		pHead("Players"); for (int i = 0; i < S->n; i++) pSeatRow(i, game_local() || S->seats[i].present ? "" : "open", false);
+	} else if (ph == PH_DRAFT) {
+		int seat = draftSeat(S); bool me = ctl(seat); int left = budgetFor(S, seat) - pts(S, seat);
+		char b[200]; snprintf(b, sizeof b, "%s - %d pts left", me ? (game_local() ? seatName(S, seat) : "Your pick") : seatName(S, seat), left);
+		if (me && game_local()) snprintf(b, sizeof b, "%s, your pick - %d pts left", seatName(S, seat), left);
+		else if (!me) snprintf(b, sizeof b, "%s is picking - %d pts left", seatName(S, seat), left);
+		pBanner(b, seatc(seat));
+		for (int i = 0; i < S->n; i++) { char r[32]; snprintf(r, sizeof r, "%d/%d pts", pts(S, i), budgetFor(S, i)); pSeatRow(i, r, i == seat); }
+		if (me && pButton("pass", "Stop drafting")) { GameAction a = { .type = GA_PASS }; post(&a); }
+		pFilters(true);
+		static int list[HB_NCARDS]; int n = sorted_cards(list, me ? left : -1);
+		for (int i = 0; i < n; i++) {
+			int c = list[i], o = owner_of(c); bool can = me && o < 0 && hb_cards[c].p <= left;
+			char k[24]; snprintf(k, sizeof k, "c%s", hb_cards[c].id);
+			char tag[120]; if (o >= 0) snprintf(tag, sizeof tag, "Drafted by %s", seatName(S, o));
+			COpt opt = { .pref = can, .dim = o >= 0 || (me && hb_cards[c].p > left), .owner = o, .tag = o >= 0 ? tag : NULL };
+			if (pCard(k, c, opt)) { if (can) { GameAction a = { .type = GA_PICK, .card = c }; post(&a); } else vs.detail = c; }
+		}
+	} else if (ph == PH_DEPLOY) {
+		int seat = -1;
+		int seats[HB_MAXP], ns = deploySeats(S, seats);
+		for (int i = 0; i < ns; i++) if (ctl(seats[i]) && !S->deploy_ready[seats[i]]) { seat = seats[i]; break; }
+		if (seat < 0) {
+			pBanner("Waiting for the other armies", COL_GOLD);
+		} else {
+			int un = 0; for (int i = 0; i < S->nunits; i++) if (S->units[i].o == seat && S->units[i].k == HNONE) un++;
+			char b[160]; snprintf(b, sizeof b, "%s: deploy your army", seatName(S, seat)); pBanner(b, seatc(seat));
+			pText("Pick a card, then press A on an open hex in your colored zone. Press it on a placed figure to pick it up.", 12, COL_SOFT);
+			static const char *rk[2] = {"autoDep", "ready"}, *rl[2] = {"Auto-deploy", "Ready"}; bool pr[2] = {false, true};
+			int r = pRow(2, rk, rl, pr, NULL);
+			if (r == 0) { GameAction a = { .type = GA_AUTODEPLOY, .seat = seat }; post(&a); }
+			if (r == 1) { vs.deploySel[0] = 0; GameAction a = { .type = GA_READY, .seat = seat, .a = 1 }; post(&a); }
+			char h[40]; snprintf(h, sizeof h, "To place - %d", un); pHead(h);
+			int16_t cards[64]; int nc = 0;
+			for (int i = 0; i < S->nunits; i++) { const Unit *u = &S->units[i]; if (u->o != seat || u->k != HNONE) continue; bool d = false; for (int j = 0; j < nc; j++) if (cards[j] == u->card) d = true; if (!d && nc < 64) cards[nc++] = u->card; }
+			int si = unit_idx(vs.deploySel);
+			for (int j = 0; j < nc; j++) {
+				int cnt = 0; for (int i = 0; i < S->nunits; i++) if (S->units[i].o == seat && S->units[i].k == HNONE && S->units[i].card == cards[j]) cnt++;
+				char tag[32]; snprintf(tag, sizeof tag, "%d to place", cnt); char k[24]; snprintf(k, sizeof k, "d%s", hb_cards[cards[j]].id);
+				COpt o = { .sel = si >= 0 && S->units[si].card == cards[j], .owner = -1, .tag = tag };
+				if (pCard(k, cards[j], o)) {
+					for (int i = 0; i < S->nunits; i++) if (S->units[i].o == seat && S->units[i].k == HNONE && S->units[i].card == cards[j]) { snprintf(vs.deploySel, sizeof vs.deploySel, "%s", S->units[i].id); break; }
+					setFocus(F_BOARD);
+				}
+			}
+		}
+		pHead("Players");
+		for (int i = 0; i < S->n; i++) pSeatRow(i, S->deploy_ready[i] ? "ready" : "placing...", false);
+	} else if (ph == PH_BATTLE || ph == PH_OVER) {
+		const Turn *t = &S->turn;
+		if (ph == PH_OVER) {
+			char b[160]; if (S->winner >= 0) snprintf(b, sizeof b, "%s is victorious", seatName(S, S->winner)); else snprintf(b, sizeof b, "The battle ends in a draw");
+			pBanner(b, S->winner >= 0 ? seatc(S->winner) : COL_GOLD);
+			if (game_is_host()) {
+				static const char *rk[2] = {"rematch", "newMap"}, *rl[2] = {"Rematch", "New map"}; bool pr[2] = {true, false};
+				int r = pRow(2, rk, rl, pr, NULL);
+				if (r == 0) { GameAction a = { .type = GA_REMATCH }; post(&a); }
+				if (r == 1) { GameAction a = { .type = GA_NEWMAP }; post(&a); }
+			}
+		} else if (S->has_pend && S->pend.present) {
+			int roller = pendRoller(S);
+			if (S->pend.kind == 0) pBanner("Parting strikes!", COL_DANGER);
+			else { char b[200]; int ai = unit_by_id(S, S->pend.by), ti = unit_by_id(S, S->pend.list[S->pend.i]);
+				snprintf(b, sizeof b, "%s attacks %s: %d vs %d dice", hb_cards[S->units[ai].card].n, hb_cards[S->units[ti].card].n, S->pend.A, S->pend.D); pBanner(b, seatc(S->units[ai].o)); }
+			if (roller >= 0 && ctl(roller)) {
+				char b[120]; snprintf(b, sizeof b, "%s: roll the %s dice (A)", seatName(S, roller), S->pend.kind == 0 ? "strike" : S->pend.step == 0 ? "attack" : "defense");
+				if (pPrimary("roll", b, true)) { GameAction a = { .type = GA_PEND }; post(&a); }
+			} else { char b[120]; snprintf(b, sizeof b, "Waiting for %s to roll.", seatName(S, roller)); pText(b, 12, COL_SOFT); }
+		} else if (t->stage == ST_INIT && t->init.present) {
+			char b[64]; snprintf(b, sizeof b, "Round %d - roll for initiative", t->round); pBanner(b, COL_GOLD);
+			for (int i = 0; i < t->init.ng; i++) {
+				int sseat = t->init.group[i];
+				char r[16]; if (t->init.has_cur[sseat]) snprintf(r, sizeof r, "%d", t->init.cur[sseat]); else snprintf(r, sizeof r, "...");
+				pSeatRow(sseat, r, false);
+				if (!t->init.has_cur[sseat] && ctl(sseat)) { char k[16], lab[120]; snprintf(k, sizeof k, "ini%d", sseat); snprintf(lab, sizeof lab, "%s: roll the d20", seatName(S, sseat)); if (pPrimary(k, lab, true)) { GameAction a = { .type = GA_INIT, .seat = sseat }; post(&a); } }
+			}
+		} else if (classic(S) && t->stage == ST_ORDERS) {
+			char b[80]; snprintf(b, sizeof b, "Round %d - Place order markers", t->round); pBanner(b, COL_GOLD);
+			int need[HB_MAXP], nn = needOrders(S, need), seat = -1;
+			for (int i = 0; i < nn; i++) if (ctl(need[i])) { seat = need[i]; break; }
+			if (seat >= 0) {
+				int16_t cards[64]; int nc = cardsAlive(S, seat, cards);
+				if (!(vs.ord.seat == seat && vs.ord.round == t->round)) { vs.ord.seat = seat; vs.ord.round = t->round; vs.ord.o[0] = vs.ord.o[1] = vs.ord.o[2] = cards[0]; vs.ord.o[3] = cards[nc - 1]; }
+				char h[120]; snprintf(h, sizeof h, "%s: secret orders", seatName(S, seat)); pHead(h);
+				int humans = 0; for (int i = 0; i < S->n; i++) if (!isBot(S, i)) humans++;
+				pText(humans > 1 && game_local() ? "Choose the card for each of your three turns this round. X is a decoy. Other players: look away." : "Choose the card for each of your three turns this round. X is a decoy.", 12, COL_SOFT);
+				const char *names[64]; for (int i = 0; i < nc; i++) names[i] = hb_cards[cards[i]].n;
+				static const char *mk[4] = {"ord1", "ord2", "ord3", "ordX"}, *ml[4] = {"Order 1", "Order 2", "Order 3", "Decoy X"};
+				for (int m = 0; m < 4; m++) {
+					int ci = 0; for (int i = 0; i < nc; i++) if (cards[i] == vs.ord.o[m]) ci = i;
+					int v = pSelect(mk[m], ml[m], names, nc, ci, false); if (v >= 0) vs.ord.o[m] = cards[v];
+				}
+				if (pPrimary("lock", "Lock in orders", true)) { GameAction a = { .type = GA_ORDERS, .seat = seat }; memcpy(a.ord, vs.ord.o, sizeof a.ord); post(&a); setFocus(F_BOARD); }
+			}
+			pHead("Orders");
+			int alive[HB_MAXP], na = aliveSeats(S, alive);
+			for (int i = 0; i < na; i++) pSeatRow(alive[i], t->has_orders[alive[i]] ? "placed" : "placing...", false);
+		} else {
+			bool me = ctl(t->seat);
+			char b[200];
+			if (classic(S) && t->card >= 0) snprintf(b, sizeof b, "Round %d - Order %d - %s - %s", t->round, t->marker, me ? (game_local() ? seatName(S, t->seat) : "Your turn") : seatName(S, t->seat), hb_cards[t->card].n);
+			else snprintf(b, sizeof b, "Round %d - %s", t->round, me ? "Your turn" : seatName(S, t->seat));
+			pBanner(b, seatc(t->seat));
+			if (me) {
+				pText(t->attacking ? "Attacking: pick a figure, then a red-ringed target." : "Move figures (blue hexes), then attack. Attacking ends movement.", 12, COL_SOFT);
+				int16_t cards[64]; int nc = 0;
+				if (classic(S)) { if (t->card >= 0) cards[nc++] = (int16_t)t->card; }
+				else nc = cardsAlive(S, t->seat, cards);
+				for (int j = 0; j < nc; j++) {
+					char tag[200]; size_t l = 0; tag[0] = 0;
+					for (int i = 0; i < S->nunits && l < sizeof tag - 40; i++) {
+						const Unit *u = &S->units[i]; if (u->card != cards[j] || u->o != t->seat || u->hp <= 0) continue;
+						char one[48]; if (hb_cards[u->card].hp > 1) snprintf(one, sizeof one, "HP %d", (int)u->hp); else snprintf(one, sizeof one, "fig");
+						l += (size_t)snprintf(tag + l, sizeof tag - l, "%s%s%s%s", l ? ", " : "", one, t->moved[i] ? " moved" : "", t->atk[i] ? " attacked" : "");
+					}
+					char k[24]; snprintf(k, sizeof k, "a%s", hb_cards[cards[j]].id);
+					COpt o = { .sel = t->card == cards[j], .owner = -1, .tag = tag };
+					if (pCard(k, cards[j], o)) {
+						for (int i = 0; i < S->nunits; i++) { const Unit *u = &S->units[i]; if (u->card == cards[j] && u->o == t->seat && u->hp > 0 && u->k != HNONE) { vs.cur = u->k; snprintf(vs.sel, sizeof vs.sel, "%s", u->id); if (t->card != cards[j]) { GameAction a = { .type = GA_CARD, .card = cards[j] }; post(&a); } setFocus(F_BOARD); board_focus(u->k); break; } }
+					}
+				}
+				if (pPrimary("end", t->card >= 0 ? "End turn (X)" : "Pass turn", true)) endMyTurn();
+			}
+			if (classic(S)) {
+				for (int i = 0; i < HB_MAXP; i++) if (t->has_orders[i] && ctl(i)) {
+					char h[120]; snprintf(h, sizeof h, "%s's markers", seatName(S, i)); pHead(h);
+					char line[400]; size_t l = 0; static const char *mn[4] = {"1", "2", "3", "X"};
+					for (int m = 0; m < 4; m++) {
+						bool used = false; if (m < 3) for (int x = 0; x <= t->idx && x < t->norder; x++) if (t->order[x].i == i && t->order[x].m == m + 1) used = true;
+						l += (size_t)snprintf(line + l, l < sizeof line ? sizeof line - l : 0, "%s%s: %s%s", m ? "   " : "", mn[m], t->orders[i][m] >= 0 ? hb_cards[t->orders[i][m]].n : "?", used ? " (used)" : "");
+					}
+					pText(line, 12, COL_TEXT);
+				}
+			}
+		}
+		pDice();
+		pHead("Armies");
+		for (int i = 0; i < S->n; i++) {
+			int alive = 0, all = 0; for (int u = 0; u < S->nunits; u++) if (S->units[u].o == i) { all++; if (S->units[u].hp > 0) alive++; }
+			char r[32]; snprintf(r, sizeof r, "%d/%d figures", alive, all); pSeatRow(i, r, ph == PH_BATTLE && t->seat == i);
+		}
+	}
+	if (game_local() && S->has_bots && ph != PH_OVER) {
+		bool any = false; for (int i = 0; i < S->n; i++) if (isBot(S, i)) any = true;
+		if (any) {
+			pHead("Bots");
+			char sp[32]; snprintf(sp, sizeof sp, "Speed: %s", vs.bot_speed);
+			const char *rk[2] = {"bs", "bp"}, *rl[2] = {sp, game_paused() ? "Resume" : "Pause"};
+			int r = pRow(2, rk, rl, NULL, NULL);
+			if (r == 0) { const char *n = !strcmp(vs.bot_speed, "slow") ? "normal" : !strcmp(vs.bot_speed, "normal") ? "fast" : "slow"; snprintf(vs.bot_speed, sizeof vs.bot_speed, "%s", n); game_set_bot_speed(n); settings_set_value("botSpeed", n); }
+			if (r == 1) game_set_paused(!game_paused());
+			if (pButton("diff", vs.showDiff ? "Hide bot difficulty" : "Change bot difficulty")) vs.showDiff = !vs.showDiff;
+			if (vs.showDiff) for (int i = 0; i < S->n; i++) if (isBot(S, i)) {
+				char k[8]; snprintf(k, sizeof k, "lv%d", i);
+				int v = pSelect(k, seatName(S, i), hb_level_name, 5, S->bots[i], false);
+				if (v >= 0) { GameAction a = { .type = GA_BOTLEVEL, .seat = i, .a = v }; post(&a); }
+			}
+		}
+	}
+	if (ph != PH_DRAFT) pLog(ph == PH_OVER ? 12 : 6);
+	PY += 6;
+	static const char *rk[2] = {"rules", "leave"}, *rl[2] = {"Rules", "Leave game"};
+	int r = pRow(2, rk, rl, NULL, NULL);
+	if (r == 0) goScreen(SCR_RULES);
+	if (r == 1) leaveGame();
+}
+static void build_panel(int p) {
+	pass = p;
+	if (p == P_LAYOUT) { nitems = 0; banner_set = false; }
+	else nitems = 0;
+	if (vs.screen == SCR_ROSTER) screenRoster();
+	else if (vs.screen == SCR_RULES) screenRules();
+	else if (vs.screen == SCR_NEWGAME) screenNewGame();
+	else if (vs.screen == SCR_ONLINE) screenOnline();
+	else if (S) screenGame();
+	else screenMenu();
+	if (p == P_LAYOUT) vs.contentH = PY + 10;
+}
+
+/* ------------------------------------------------------------ the board: what A does there */
+static void clickHex(HKey k) {
+	if (!S || k == HNONE) return;
+	if (S->phase == PH_MAP) {
+		if (!game_is_host()) return;
+		GameAction a = { .type = GA_EDIT, .k = k, .a = vs.edit_terr < 12 ? "gdrswlnimpcx"[vs.edit_terr] : 't', .seat = vs.edit_seat, .b = vs.edit_struct };
+		snprintf(a.text, sizeof a.text, "%s", vs.edit_tool); post(&a); return;
+	}
+	if (S->phase == PH_DEPLOY) {
+		int seat = -1, seats[HB_MAXP], ns = deploySeats(S, seats);
+		for (int i = 0; i < ns; i++) if (ctl(seats[i]) && !S->deploy_ready[seats[i]]) { seat = seats[i]; break; }
+		if (seat < 0) { toast("You are ready."); return; }
+		int occ = unitAt(S, k);
+		if (occ >= 0 && S->units[occ].o == seat) { snprintf(vs.deploySel, sizeof vs.deploySel, "%s", S->units[occ].id); GameAction a = { .type = GA_UNPLACE, .seat = seat }; snprintf(a.uid, sizeof a.uid, "%s", S->units[occ].id); post(&a); return; }
+		if (zt_get(&S->zones, k) != seat || occ >= 0 || hasTree(S, k)) { toast("Place figures on open hexes in your colored start zone."); return; }
+		int ui_ = unit_idx(vs.deploySel);
+		if (ui_ < 0 || S->units[ui_].k != HNONE) { ui_ = -1; for (int i = 0; i < S->nunits; i++) if (S->units[i].o == seat && S->units[i].k == HNONE) { ui_ = i; break; } }
+		if (ui_ < 0) return;
+		GameAction a = { .type = GA_PLACE, .k = k, .seat = seat }; snprintf(a.uid, sizeof a.uid, "%s", S->units[ui_].id); post(&a);
+		/* the next figure of the same card */
+		vs.deploySel[0] = 0;
+		for (int i = 0; i < S->nunits; i++) if (i != ui_ && S->units[i].o == seat && S->units[i].k == HNONE && S->units[i].card == S->units[ui_].card) { snprintf(vs.deploySel, sizeof vs.deploySel, "%s", S->units[i].id); break; }
+		return;
+	}
+	if (S->phase != PH_BATTLE || S->turn.stage == ST_ORDERS || S->turn.stage == ST_INIT) return;
+	if (S->has_pend && S->pend.present) { if (ctl(pendRoller(S))) toast("Roll the dice first (A in the panel)."); return; }
+	const Turn *t = &S->turn; bool me = ctl(t->seat); int occ = unitAt(S, k);
+	if (!me) { if (occ >= 0) vs.detail = S->units[occ].card; return; }
+	int si = unit_idx(vs.sel);
+	if (si >= 0 && S->units[si].hp > 0) {
+		static Targets tg; targetsFor(S, si, &tg);
+		for (int i = 0; i < tg.n; i++) if (tg.k[i] == k) { GameAction a = { .type = GA_ATTACK, .k = k }; snprintf(a.uid, sizeof a.uid, "%s", vs.sel); post(&a); return; }
+		if (!t->attacking && !t->moved[si]) {
+			static MoveOpts mo; moveOpts(S, si, &mo);
+			for (int i = 0; i < mo.ndest; i++) if (mo.node[mo.dest[i]].k == k) { GameAction a = { .type = GA_MOVE, .k = k }; snprintf(a.uid, sizeof a.uid, "%s", vs.sel); post(&a); return; }
+		}
+	}
+	if (occ >= 0 && S->units[occ].o == t->seat) {
+		const Unit *u = &S->units[occ];
+		if (classic(S) && t->card != u->card) { char m[200]; snprintf(m, sizeof m, "Order %d is on %s.", t->marker, t->card >= 0 ? hb_cards[t->card].n : "?"); toast(m); vs.detail = u->card; return; }
+		if (t->card >= 0 && t->card != u->card) {
+			bool started = t->attacking; for (int i = 0; i < S->nunits; i++) if (t->moved[i]) started = true;
+			if (started) { char m[200]; snprintf(m, sizeof m, "This turn belongs to %s.", hb_cards[t->card].n); toast(m); vs.detail = u->card; return; }
+		}
+		if (t->card != u->card) { GameAction a = { .type = GA_CARD, .card = u->card }; post(&a); }
+		snprintf(vs.sel, sizeof vs.sel, "%s", u->id);
+		return;
+	}
+	if (occ >= 0) vs.detail = S->units[occ].card;
+}
+static void moveCursor(int dx, int dy) {
+	/* to the neighbouring hex whose direction on screen best matches the + Control Pad */
+	static const int NB[6][2] = {{1,-1},{1,0},{0,1},{-1,1},{-1,0},{0,-1}};
+	if (vs.cur == HNONE) vs.cur = HK(0, 0);
+	float x0, y0; if (!board_project(vs.cur, 0, &x0, &y0)) return;
+	HKey best = HNONE; float bs = -1e9f;
+	for (int d = 0; d < 6; d++) {
+		int q = HQ(vs.cur) + NB[d][0], r = HR(vs.cur) + NB[d][1];
+		if (!inBoard(q, r)) continue;
+		float x, y; if (!board_project(HK(q, r), 0, &x, &y)) continue;
+		float vx = x - x0, vy = y - y0, l = hypotf(vx, vy); if (l < 1e-3f) l = 1;
+		float s = (vx * dx + vy * dy) / l;
+		if (s > bs) { bs = s; best = HK(q, r); }
+	}
+	if (best != HNONE && bs > .3f) { vs.cur = best; board_focus(best); }
+}
+static void centerCursor(void) {
+	HKey k = HNONE;
+	if (S) {
+		for (int i = 0; i < S->nunits && k == HNONE; i++) { const Unit *u = &S->units[i]; if (u->hp > 0 && u->k != HNONE && ctl(u->o) && !isBot(S, u->o)) k = u->k; }
+		if (k == HNONE) for (int i = 0; i < S->zones.n; i++) if (ctl(S->zones.seat[i])) { k = S->zones.key[i]; break; }
+	}
+	vs.cur = k == HNONE ? HK(0, 0) : k;
+}
+
+/* ------------------------------------------------------------ pop-ups */
+static int menu_items(const char **out) {
+	int n = 0; out[n++] = "Resume";
+	if (S) out[n++] = "Leave game";
+	out[n++] = "How to play"; out[n++] = "Settings"; out[n++] = "Exit to Launcher";
+	return n;
+}
+static void menu_choose(int i) {
+	audio_sfx("click", 0, 0);
+	const char *o[8]; menu_items(o);
+	const char *c = o[i];
+	vs.menuOpen = false;
+	if (!strcmp(c, "Leave game")) leaveGame();
+	else if (!strcmp(c, "How to play")) goScreen(SCR_RULES);
+	else if (!strcmp(c, "Settings")) { vs.settings = true; settings_open(); }
+	else if (!strcmp(c, "Exit to Launcher")) vs.quit = true;
+}
+static void menu_geom(float *x, float *y, float *w, float *h, int *n) {
+	const char *o[8]; *n = menu_items(o); *w = 300; *h = 58 + *n * 34; *x = (L.SW - *w) / 2; *y = (L.CH - *h) / 2;
+}
+static void draw_menu(void) {
+	gfx_rect(0, 0, L.SW, L.CH, rgba(0, 0, 0, 140));
+	float x, y, w, h; int n; menu_geom(&x, &y, &w, &h, &n);
+	gfx_panel(x, y, w, h);
+	gfx_text(x + 14, y + 18, "Menu", 14, COL_TITLE, 0, 0); gfx_rect(x + 14, y + 32, w - 28, 1, COL_RULE);
+	const char *o[8]; menu_items(o);
+	for (int i = 0; i < n; i++) { float ry = y + 44 + i * 34; gfx_frost(x + 14, ry, w - 28, 26); if (i == vs.menuIdx) gfx_gold_ring(x + 14, ry, w - 28, 26); txt(o[i], x + 26, ry + 18, 13, COL_TEXT, 0, 0); }
+}
+static void draw_detail(int cid) {
+	const HbCard *c = &hb_cards[cid];
+	float right = L.dock ? L.BW : L.SW - L.PW, x = 16, w = fminf(right - 32, 520), y = 44;
+	char lines[40][160]; int nl = 0;
+	for (int i = 0; i < c->nab && nl < 36; i++) { char a[400]; snprintf(a, sizeof a, "%s: %s", hb_abil[c->ab[i]].name, hb_abil[c->ab[i]].desc); nl += wrap(a, w - 30, 12, lines + nl, 40 - nl); }
+	float h = fminf(L.CH - y - 12, 102 + nl * 17);
+	gfx_panel(x, y, w, h);
+	portrait(x + 36, y + 36, 24, cid, -1);
+	txt(c->n, x + 70, y + 29, 17, COL_TEXT, 0, w - 160);
+	char sub[160]; snprintf(sub, sizeof sub, "%s - %s%s", c->t, c->kind == 0 ? "Hero" : c->kind == 1 ? "Squad" : "Base", c->f > 1 ? "" : ""); if (c->f > 1) { size_t l = strlen(sub); snprintf(sub + l, sizeof sub - l, " of %d", c->f); }
+	txt(sub, x + 70, y + 47, T_CAP, COL_SOFT, 0, w - 90);
+	char p[16]; snprintf(p, sizeof p, "%d pts", c->p); txt(p, x + w - 14, y + 29, 16, COL_GOLD, 2, 0);
+	gfx_rect(x + 14, y + 66, w - 28, 1, COL_RULE);
+	char st[96]; txt(statLine(cid, st, sizeof st), x + 16, y + 85, T_BODY, COL_TEXT, 0, w - 30);
+	for (int i = 0; i < nl; i++) { float ly = y + 106 + i * 17; if (ly < y + h - 6) txt(lines[i], x + 16, ly, T_CAP, COL_SOFT, 0, 0); }
+}
+
+/* ------------------------------------------------------------ the HUD over the board */
+static void draw_logo(float cx, float cy, float s) {
+	float r = s, k = .866f * r, t = s * .17f, y = 0;
+	static const char *cols[3][2] = {{"#76571f", "#96702a"}, {"#4b4c50", "#5f6066"}, {"#3a5426", "#4c6b30"}};
+	for (int i = 0; i < 3; i++) {
+		Color l = hexc(cols[i][0], 255), rc = hexc(cols[i][1], 255);
+		gfx_tri(cx - k, cy + r / 2 + y, cx, cy + r + y, cx, cy + r + y + t, l); gfx_tri(cx - k, cy + r / 2 + y, cx, cy + r + y + t, cx - k, cy + r / 2 + y + t, l);
+		gfx_tri(cx, cy + r + y, cx + k, cy + r / 2 + y, cx + k, cy + r / 2 + y + t, rc); gfx_tri(cx, cy + r + y, cx + k, cy + r / 2 + y + t, cx, cy + r + y + t, rc);
+		y += t;
+	}
+	for (int ring = 0; ring < 2; ring++) {
+		float rr = ring ? r * .4f : r; Color c = ring ? hexc("#e8e3d3", 255) : hexc("#d4a74a", 255);
+		for (int i = 0; i < 6; i++) { float a0 = 3.14159f / 3 * i - 3.14159f / 2, a1 = 3.14159f / 3 * (i + 1) - 3.14159f / 2; gfx_tri(cx, cy, cx + cosf(a0) * rr, cy + sinf(a0) * rr, cx + cosf(a1) * rr, cy + sinf(a1) * rr, c); }
+	}
+}
+static const char *phase_name(int p) { static const char *n[] = {"Lobby", "Building the map", "Draft", "Deployment", "Battle", "Game over"}; return n[p]; }
+static void draw_hud(void) {
+	float right = boardRight();
+	if (!S) {
+		float w = L.dock ? L.BW : L.SW - L.PW, c = w / 2, top = L.CH * .30f;
+		float s = fminf(70, w * .16f), ts = fminf(40, (w - 40) / 8.6f);
+		draw_logo(c, top, s);
+		float a = tw("Hexbound", ts), b = tw(" Legends", ts), x0 = c - (a + b) / 2;
+		txt("Hexbound", x0, top + s * 1.95f + 22, ts, COL_TEXT, 0, 0); txt(" Legends", x0 + a, top + s * 1.95f + 22, ts, hexc("#d4a74a", 255), 0, 0);
+		txt("HEX SKIRMISH FOR GAMECUBE", c, top + s * 1.95f + 48, 12, COL_SOFT, 1, 0);
+		return;
+	}
+	bool closed = !L.dock && !vs.drawerOpen;
+	char left[200];
+	if (closed && banner_set) snprintf(left, sizeof left, "%s", banner_text);
+	else { snprintf(left, sizeof left, "%s - %s", game_local() ? "Offline" : S->code, phase_name(S->phase)); if (S->phase == PH_BATTLE && S->turn.present) { size_t l = strlen(left); snprintf(left + l, sizeof left - l, " - Round %d", S->turn.round); } }
+	float lw = fminf(tw(left, 12) + (closed && banner_set ? 44 : 26), right - 24);
+	chip(10, 8, lw, 24);
+	float x = 21;
+	if (closed && banner_set) { gfx_circle(x + 4, 20, 5, banner_col); x += 14; }
+	txt(left, x, 24, 12, COL_TEXT, 0, lw - (x - 10) - 10);
+	/* the hex under the cursor */
+	bool show = vs.pointer ? vs.pointerOnBoard : vs.focus == F_BOARD;
+	const char *col = show && vs.cur != HNONE ? ht_get(&S->map, vs.cur) : NULL;
+	if (col) {
+		char g[16]; int ng = 0; for (const char *c = col; *c; c++) if (*c != 't') g[ng++] = *c; g[ng] = 0;
+		const char *tn = "?"; for (int i = 0; i < 12; i++) if (ng && hb_terr[i].key[0] == g[ng - 1]) tn = hb_terr[i].name;
+		char l1[160], l0[160]; snprintf(l1, sizeof l1, "%s%s, height %d", strchr(col, 't') ? "Tree on " : "", tn, ng);
+		const char *st = structAt(S, vs.cur); if (st) { size_t l = strlen(l1); snprintf(l1 + l, sizeof l1 - l, ", %s", st); }
+		int u = unitAt(S, vs.cur);
+		if (u >= 0) snprintf(l0, sizeof l0, "%s (%s)  HP %d/%d", hb_cards[S->units[u].card].n, seatName(S, S->units[u].o), (int)S->units[u].hp, hb_cards[S->units[u].card].hp);
+		float w = fminf(fmaxf(tw(l1, 12), u >= 0 ? tw(l0, 12) : 0) + 22, right - 30), h = 10 + (u >= 0 ? 2 : 1) * 17;
+		box(10, L.CH - h - 8, w, h, rgba(14, 22, 26, 224), rgba(200, 208, 220, 115), 4, 1);
+		int li = 0;
+		if (u >= 0) txt(l0, 20, L.CH - h - 8 + 21 + 17 * li++, 12, seatc(S->units[u].o), 0, w - 20);
+		txt(l1, 20, L.CH - h - 8 + 21 + 17 * li, 12, COL_TEXT, 0, w - 20);
+	}
+	if (closed) {
+		float tx = L.SW - 26, ty = L.CH / 2 - 40;
+		gfx_rrect_v(tx, ty, 30, 80, 4, rgba(76, 94, 114, 230), rgba(40, 54, 70, 235)); gfx_outline(tx, ty, 30, 80, 4, 1, COL_EDGE);
+		gfx_tri(tx + 9, ty + 30, tx + 19, ty + 23, tx + 19, ty + 37, COL_TEXT);
+		box(tx + 6, ty + 48, 18, 18, rgba(8, 8, 10, 255), rgba(255, 255, 255, 77), 9, 1); txt("Y", tx + 15, ty + 61, 11, COL_SOFT, 1, 0);
+	}
+	int th = game_thinking();
+	if ((th >= 0 || game_paused()) && game_local()) {
+		char m[160]; if (game_paused()) snprintf(m, sizeof m, "Bots paused"); else snprintf(m, sizeof m, "%s is thinking...", seatName(S, th));
+		float w = tw(m, 13) + 30, x2 = (right - w) / 2;
+		gfx_rrect_v(x2, 42, w, 26, 13, COL_GOLDHI, COL_GOLD); gfx_outline(x2, 42, w, 26, 13, 1, rgba(106, 90, 16, 230));
+		txt(m, x2 + w / 2, 59, 13, COL_GOLDINK, 1, 0);
+	}
+}
+static void draw_toast(void) {
+	const char *m = game_toast(NOW); if (!m) return;
+	float right = S ? boardRight() : L.SW;
+	char lines[6][160]; int n = wrap(m, fminf(440, right - 60), 13, lines, 6);
+	float w = 0; for (int i = 0; i < n; i++) w = fmaxf(w, gfx_text_width(lines[i], 13)); w += 36;
+	float h = 14 + n * 18, x = (right - w) / 2, y = L.CH - h - 14 - (S ? 46 : 0);
+	gfx_desc_bar(x, y, w, h);
+	for (int i = 0; i < n; i++) gfx_text(x + w / 2, y + 20 + i * 18 - 4.7f, lines[i], 13, rgba(236, 235, 255, 255), 1, 0);
+}
+
+/* ------------------------------------------------------------ input */
+static Item *item_at(float x, float y) {
+	float off = OFF(), yy = y + vs.scroll;
+	for (int i = 0; i < nitems; i++) { Item *it = &items[i]; if (yy >= it->y && yy <= it->y + it->h && x >= it->x + off && x <= it->x + off + it->w) return it; }
+	return NULL;
+}
+static bool overPanel(float x, float y) { return y < L.CH && x >= panelX() && (L.dock || vs.drawer > .5f); }
+static bool overTab(float x, float y) { if (!S || L.dock || vs.drawerOpen) return false; float tx = L.SW - 26 - 6, ty = L.CH / 2 - 40 - 6; return x >= tx && x <= tx + 38 && y >= ty && y <= ty + 92; }
+static void activate(Item *it, int dir) { if (!it || (it->disabled && !it->sel)) { audio_sfx("deny", 0, 0); return; } audio_sfx("click", 0, 0); snprintf(act_key, sizeof act_key, "%s", it->key); act_dir = dir; act_pending = true; }
+static Item *focused(void) { for (int i = 0; i < nitems; i++) if (!strcmp(items[i].key, vs.focusKey)) return &items[i]; return NULL; }
+static void panelMove(int d) {
+	int idx[MAXITEMS], n = 0; for (int i = 0; i < nitems; i++) if (!items[i].disabled || items[i].sel) idx[n++] = i;
+	if (!n) return;
+	int fi = -1; for (int i = 0; i < n; i++) if (!strcmp(items[idx[i]].key, vs.focusKey)) fi = i;
+	if (fi < 0) fi = 0;
+	else {
+		Item *cur = &items[idx[fi]];
+		if (cur->row) { int j = fi; while (j >= 0 && j < n && items[idx[j]].row == cur->row) j += d; fi = j < 0 ? 0 : j >= n ? n - 1 : j; }
+		else { fi += d; if (fi < 0) fi = 0; if (fi >= n) fi = n - 1; }
+	}
+	if (strcmp(vs.focusKey, items[idx[fi]].key)) audio_sfx("hover", 0, 0);
+	snprintf(vs.focusKey, sizeof vs.focusKey, "%s", items[idx[fi]].key);
+}
+static void panelSide(int d) {
+	Item *it = focused(); if (!it) return;
+	if (it->sel) { activate(it, d); return; }
+	if (it->row) {
+		int k = -1, row[16], nr = 0; for (int i = 0; i < nitems && nr < 16; i++) if (items[i].row == it->row && !items[i].disabled) { if (&items[i] == it) k = nr; row[nr++] = i; }
+		if (k >= 0 && k + d >= 0 && k + d < nr) snprintf(vs.focusKey, sizeof vs.focusKey, "%s", items[row[k + d]].key);
+	}
+}
+static bool rep(int slot, bool held) {
+	if (!held) { vs.rep[slot] = 0; return false; }
+	if (!vs.rep[slot]) { vs.rep[slot] = NOW + 320; return true; }
+	if (NOW >= vs.rep[slot]) { vs.rep[slot] = NOW + 85; return true; }
+	return false;
+}
+static void pointer_hover(void) {
+	float x = vs.px, y = vs.py; bool hover = false;
+	if (vs.menuOpen) {
+		float mx, my, mw, mh; int n; menu_geom(&mx, &my, &mw, &mh, &n);
+		for (int i = 0; i < n; i++) { float ry = my + 44 + i * 34; if (x >= mx + 14 && x <= mx + mw - 14 && y >= ry && y <= ry + 26) { vs.menuIdx = i; hover = true; } }
+	} else if (vs.detail >= 0) hover = false;
+	else if (overTab(x, y)) hover = true;
+	else if (overPanel(x, y)) {
+		vs.pointerOnBoard = false; vs.focus = F_PANEL;
+		Item *it = item_at(x, y); hover = it && !it->disabled;
+		if (it) snprintf(vs.focusKey, sizeof vs.focusKey, "%s", it->key);
+	} else if (S && vs.screen == SCR_GAME && y < L.CH && x < boardRight()) {
+		vs.pointerOnBoard = true; vs.focus = F_BOARD;
+		HKey k = board_pick(x, y); hover = k != HNONE;
+		if (k != HNONE) vs.cur = k;
+	}
+	vs.hover = hover;
+}
+static void zoom_step(void) {
+	static const float zs[4] = {1, 1.5f, 2.2f, 3};
+	BoardCam *c = board_cam(); int i = 0; while (i < 4 && zs[i] <= c->zoom + .01f) i++;
+	if (i >= 4) { c->zoom = 1; c->panx = c->pany = 0; } else { float k = zs[i] / c->zoom; c->zoom = zs[i]; c->panx *= k; c->pany *= k; }
+}
+static void handle_input(void) {
+	GameInput in; input_game_take(&in);
+	u32 b = in.buttons, pressed = b & ~vs.prevButtons, released = vs.prevButtons & ~b; vs.prevButtons = b;
+	if (vs.ime || vs.settings) { vs.touch.on = false; return; }
+	vs.px = in.px; vs.py = in.py;
+	if (in.pmoved) vs.pointer = true;
+	if (pressed & (PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT)) vs.pointer = false;
+	if (vs.pointer) pointer_hover();
+	if (vs.menuOpen) {
+		const char *o[8]; int n = menu_items(o);
+		if (rep(0, b & PAD_BUTTON_UP)) vs.menuIdx = (vs.menuIdx + n - 1) % n;
+		if (rep(1, b & PAD_BUTTON_DOWN)) vs.menuIdx = (vs.menuIdx + 1) % n;
+		if (pressed & PAD_BUTTON_A) {
+			if (vs.pointer) { float mx, my, mw, mh; int nn; menu_geom(&mx, &my, &mw, &mh, &nn); bool inside = vs.px >= mx && vs.px <= mx + mw && vs.py >= my && vs.py <= my + mh; bool on = false; for (int i = 0; i < nn; i++) { float ry = my + 44 + i * 34; if (vs.px >= mx + 14 && vs.px <= mx + mw - 14 && vs.py >= ry && vs.py <= ry + 26) on = true; } if (on) menu_choose(vs.menuIdx); else if (!inside) vs.menuOpen = false; }
+			else menu_choose(vs.menuIdx);
+		}
+		if (pressed & (PAD_BUTTON_B | PAD_BUTTON_START)) { vs.menuOpen = false; audio_sfx("close", 0, 0); }
+		return;
+	}
+	if (pressed & PAD_BUTTON_START) { vs.menuOpen = true; vs.menuIdx = 0; vs.touch.on = false; audio_sfx("open", 0, 0); return; }
+	if (vs.detail >= 0 && (pressed & (PAD_BUTTON_B | PAD_BUTTON_A))) { vs.detail = -1; return; }
+	BoardCam *cam = board_cam();
+	if ((pressed & PAD_BUTTON_Y) && S && !panelOpenScreen()) setFocus(vs.focus == F_BOARD || (!L.dock && !vs.drawerOpen) ? F_PANEL : F_BOARD);
+	if ((pressed & PAD_TRIGGER_Z) && S) zoom_step();
+	if (S && (pressed & PAD_TRIGGER_L)) vs.yawT -= 45;
+	if (S && (pressed & PAD_TRIGGER_R)) vs.yawT += 45;
+	bool onPanel = vs.pointer ? overPanel(vs.px, vs.py) : vs.focus == F_PANEL;
+	if (onPanel && abs(in.ry) > 18) { float mx = fmaxf(0, vs.contentH - L.CH); vs.dragScroll = true; vs.scroll = fmaxf(0, fminf(mx, vs.scroll - in.ry / 80.f * 9)); }
+	else if (S && !onPanel) {
+		if (abs(in.rx) > 40 && rep(2, true)) vs.yawT += in.rx > 0 ? 15 : -15; else if (abs(in.rx) <= 40) rep(2, false);
+		if (abs(in.ry) > 40 && rep(3, true)) vs.pitchT = fmaxf(22, fminf(88, vs.pitchT + (in.ry > 0 ? -8 : 8))); else if (abs(in.ry) <= 40) rep(3, false);
+	}
+	if (abs(in.ry) <= 18 && !vs.touch.on) vs.dragScroll = false;
+	/* the pointer pushed against the edge of the board pans it */
+	if (vs.pointer && S && !onPanel && !vs.touch.on) {
+		float k = 7 / 80.f, px = 0, py = 0;
+		if (vs.px <= 1 && in.lx < -20) px = -in.lx * k;
+		if (vs.px >= boardRight() - 2 && in.lx > 20 && boardRight() == L.SW) px = -in.lx * k;
+		if (vs.py <= 1 && in.ly > 20) py = in.ly * k;
+		if (vs.py >= L.SH - 2 && in.ly < -20) py = in.ly * k;
+		cam->panx += px; cam->pany += py;
+	}
+	bool up = rep(4, b & PAD_BUTTON_UP), down = rep(5, b & PAD_BUTTON_DOWN), left = rep(6, b & PAD_BUTTON_LEFT), right = rep(7, b & PAD_BUTTON_RIGHT);
+	/* A with the pointer: a tap, or (held and moved) a drag */
+	if (vs.pointer) {
+		float x = vs.px, y = vs.py;
+		if (pressed & PAD_BUTTON_A) {
+			if (overTab(x, y)) setFocus(F_PANEL);
+			else {
+				int area = overPanel(x, y) ? 1 : (y < L.CH ? 0 : -1);
+				if (area >= 0) { vs.touch.on = true; vs.touch.moved = false; vs.touch.sx = x; vs.touch.sy = y; vs.touch.area = area; vs.touch.panx = cam->panx; vs.touch.pany = cam->pany; vs.touch.scroll = vs.scroll; }
+			}
+		} else if (vs.touch.on && (b & PAD_BUTTON_A)) {
+			if (hypotf(x - vs.touch.sx, y - vs.touch.sy) > 10) vs.touch.moved = true;
+			if (vs.touch.moved && vs.touch.area == 0) { cam->panx = vs.touch.panx + (x - vs.touch.sx); cam->pany = vs.touch.pany + (y - vs.touch.sy); }
+			else if (vs.touch.moved && vs.touch.area == 1) { vs.dragScroll = true; vs.scroll = fmaxf(0, fminf(fmaxf(0, vs.contentH - L.CH), vs.touch.scroll - (y - vs.touch.sy))); }
+		} else if (vs.touch.on && (released & PAD_BUTTON_A)) {
+			vs.touch.on = false; vs.dragScroll = false;
+			if (!vs.touch.moved) {
+				if (vs.touch.area == 0) {
+					if (!L.dock && vs.drawerOpen && !panelOpenScreen()) setFocus(F_BOARD);
+					else if (S && vs.screen == SCR_GAME) { vs.focus = F_BOARD; HKey k = board_pick(vs.touch.sx, vs.touch.sy); if (k != HNONE) { vs.cur = k; clickHex(k); } }
+				} else {
+					Item *it = item_at(vs.touch.sx, vs.touch.sy);
+					if (it) { vs.focus = F_PANEL; snprintf(vs.focusKey, sizeof vs.focusKey, "%s", it->key); if (it->sel) activate(it, vs.touch.sx < it->x + OFF() + it->w * .45f ? -1 : 1); else activate(it, 0); }
+				}
+			}
+		}
+	}
+	if (vs.focus == F_PANEL && (L.dock || vs.drawerOpen)) {
+		if (up) panelMove(-1); if (down) panelMove(1); if (left) panelSide(-1); if (right) panelSide(1);
+		if (!vs.pointer && (pressed & PAD_BUTTON_A)) { Item *it = focused(); if (it) activate(it, 0); }
+		if ((pressed & PAD_BUTTON_B) && S && !panelOpenScreen()) setFocus(F_BOARD);
+		else if ((pressed & PAD_BUTTON_B) && vs.screen != SCR_MENU && vs.screen != SCR_GAME) goScreen(S ? SCR_GAME : SCR_MENU);
+	} else if (S) {
+		if (up) moveCursor(0, -1); if (down) moveCursor(0, 1); if (left) moveCursor(-1, 0); if (right) moveCursor(1, 0);
+		if (!vs.pointer && (pressed & PAD_BUTTON_A)) clickHex(vs.cur);
+		if ((pressed & PAD_BUTTON_B) && vs.sel[0]) vs.sel[0] = 0;
+	}
+	if (pressed & PAD_BUTTON_X) {
+		if (S && S->phase == PH_MAP) { if (vs.pointer) { HKey k = board_pick(vs.px, vs.py); if (k != HNONE) vs.cur = k; } char t[8]; snprintf(t, sizeof t, "%s", vs.edit_tool); snprintf(vs.edit_tool, sizeof vs.edit_tool, "lower"); clickHex(vs.cur); snprintf(vs.edit_tool, sizeof vs.edit_tool, "%s", t); }
+		else endMyTurn();
+	}
+}
+
+/* ------------------------------------------------------------ the frame */
+void ui_init(void) {
+	memset(&vs, 0, sizeof vs);
+	layout();
+	vs.detail = -1; vs.cur = HK(0, 0); vs.drawerOpen = true; vs.drawer = 1;
+	vs.off.n = 2; vs.off.b = 500; vs.off.r = 0; vs.off.map = 0;
+	vs.off.seats[0] = LV_NONE; for (int i = 1; i < 6; i++) vs.off.seats[i] = LV_NORMAL;
+	snprintf(vs.edit_tool, sizeof vs.edit_tool, "raise");
+	AppSettings s = settings_get(); snprintf(vs.bot_speed, sizeof vs.bot_speed, "%s", s.bot_speed); game_set_bot_speed(s.bot_speed);
+	vs.yawT = -18; vs.pitchT = 48;
+	input_game_block(false);
+#ifndef GEKKO
+	/* (PC test builds) online tests without the keyboard: HB_AUTOJOIN=CODE finds and joins a room;
+	 * HB_AUTOHOST=1 hosts here and creates a 2-player game */
+	{
+		const char *j = getenv("HB_AUTOJOIN"), *h = getenv("HB_AUTOHOST");
+		if (j) { GameAction a = { .type = GA_NET_FIND }; snprintf(a.text, sizeof a.text, "%s", j); post(&a); vs.screen = SCR_ONLINE; }
+		if (h) { GameAction a = { .type = GA_NET_HOST }; post(&a); GameAction c = { .type = GA_NET_CREATE, .n = 2, .budget = 300, .R = 0 }; post(&c); vs.screen = SCR_GAME; }
+	}
+#endif
+}
+void ui_video_changed(void) { layout(); board_cam_reset(); vs.scroll = 0; vs.drawer = vs.drawerOpen ? 1 : 0; }
+bool ui_quit(void) { return vs.quit; }
+bool ui_pointer_shown(void) { return vs.pointer; }
+bool ui_pointer_hover(void) { return vs.hover; }
+static void ime_done(void) {
+	char t[64]; int r = osk_poll(t, sizeof t);
+	if (!r) return;
+	int what = vs.ime; vs.ime = IME_NONE;
+	if (r < 0) return;
+	char *p = t; while (*p == ' ') p++; size_t l = strlen(p); while (l && p[l - 1] == ' ') p[--l] = 0;
+	if (what == IME_NAME) game_set_name(p);
+	else if (what == IME_SEARCH) snprintf(vs.q, sizeof vs.q, "%s", p);
+	else if (what == IME_ADDR && p[0]) { GameAction a = { .type = GA_NET_CONNECT }; snprintf(a.text, sizeof a.text, "%s", p); post(&a); }
+	else if (what == IME_JOINCODE && p[0]) { GameAction a = { .type = GA_NET_FIND }; snprintf(a.text, sizeof a.text, "%s", p); post(&a); }
+	else if (what == IME_CODE && p[0]) { GameAction a = { .type = GA_NET_JOIN }; snprintf(a.text, sizeof a.text, "%s", p); post(&a); goScreen(SCR_GAME); }
+}
+void ui_update(float now) {
+	NOW = now;
+	static double seen_throw = -1; static bool seen_ok, board_pending;
+	if (game_view_refresh()) {
+		S = game_view();
+		/* a new throw: the dice fly first (the board catches up when they land, as on the PC) */
+		if (S) {
+			double tid = S->has_lastThrow && S->lastThrow.present ? S->lastThrow.id : -1;
+			if (seen_ok && tid >= 0 && tid != seen_throw) {
+				const Throw *t = &S->lastThrow; Color c = seatc(t->seat20);
+				dice3d_play(t->faces.f, t->faces.n, t->init ? t->n20 : 0, (GXColor){ c.r, c.g, c.b, 255 }, now);
+			}
+			seen_throw = tid; seen_ok = true;
+		} else seen_ok = false;
+		audio_watch(S, game_ctl);
+		board_pending = true;
+	}
+	S = game_view();
+#ifndef GEKKO
+	/* (PC test builds) HB_DICETEST=1: throw dice when a battle starts, HB_DICETEST=20 a d20 */
+	{ static bool thrown; const char *dt = getenv("HB_DICETEST"); if (dt && !thrown && S && S->phase == PH_BATTLE) { thrown = true; int8_t f[6] = {0, 1, 2, 0, 0, 1}; dice3d_play(f, 6, atoi(dt) == 20 ? 17 : 0, (GXColor){ 224, 83, 61, 255 }, now); } }
+#endif
+	if (board_pending && S && !(dice3d_busy() && S->phase == PH_BATTLE)) { board_sync(S); board_pending = false; }
+	{
+		AppSettings st = settings_get();
+		audio_set_volume(st.music / 10.f, st.sfx / 10.f);
+		board_set_detail(!strcmp(st.detail, "low") || (!strcmp(st.detail, "auto") && S && S->R >= 14));
+	}
+	if (vs.ime) ime_done();
+	if (vs.settings && !settings_is_open()) {
+		vs.settings = false; vs.prevButtons = 0xffff;
+		AppSettings s = settings_get(); snprintf(vs.bot_speed, sizeof vs.bot_speed, "%s", s.bot_speed); game_set_bot_speed(s.bot_speed);
+		layout();
+	}
+	/* the panel's items from last frame are what the controls act on */
+	handle_input();
+	/* the phase changed: the focus goes where the action is */
+	char key[64];
+	if (S) snprintf(key, sizeof key, "%d.%d.%d.%d", S->phase, S->turn.present ? S->turn.stage : -1, S->turn.present ? S->turn.seat : -1, S->has_pend && S->pend.present);
+	else snprintf(key, sizeof key, "none");
+	if (strcmp(key, vs.phaseKey)) {
+		bool wasNone = !strcmp(vs.phaseKey, "none") || !vs.phaseKey[0];
+		snprintf(vs.phaseKey, sizeof vs.phaseKey, "%s", key);
+		if (S) {
+			if (vs.screen == SCR_MENU || vs.screen == SCR_NEWGAME || vs.screen == SCR_ONLINE) vs.screen = SCR_GAME;
+			vs.focusKey[0] = 0; vs.scroll = 0;
+			bool myDeploy = false; if (S->phase == PH_DEPLOY) { int seats[HB_MAXP], n = deploySeats(S, seats); for (int i = 0; i < n; i++) if (ctl(seats[i]) && !isBot(S, seats[i]) && !S->deploy_ready[seats[i]]) myDeploy = true; }
+			bool boardPhase = (S->phase == PH_MAP && game_is_host()) || myDeploy || (S->phase == PH_BATTLE && S->turn.stage == ST_PLAY && ctl(S->turn.seat) && !isBot(S, S->turn.seat) && !(S->has_pend && S->pend.present));
+			if (S->phase == PH_BATTLE && S->turn.stage == ST_ORDERS) boardPhase = false;
+			setFocus(boardPhase ? F_BOARD : F_PANEL);
+			if (wasNone) centerCursor();
+			vs.sel[0] = 0;
+			if (S->phase == PH_BATTLE && S->turn.stage == ST_PLAY && ctl(S->turn.seat) && S->turn.card >= 0)
+				for (int i = 0; i < S->nunits; i++) { const Unit *u = &S->units[i]; if (u->card == S->turn.card && u->o == S->turn.seat && u->hp > 0 && u->k != HNONE) { vs.cur = u->k; snprintf(vs.sel, sizeof vs.sel, "%s", u->id); board_focus(u->k); break; } }
+		} else { if (vs.screen == SCR_GAME) vs.screen = SCR_MENU; setFocus(F_PANEL); }
+	}
+	if (panelOpenScreen() && !L.dock && !vs.drawerOpen) vs.drawerOpen = true;
+	float target = L.dock ? 1 : (vs.drawerOpen ? 1 : 0);
+	if (vs.drawer != target) { vs.drawer += (target - vs.drawer) * .35f; if (fabsf(target - vs.drawer) < .01f) vs.drawer = target; }
+	/* the camera eases to where L, R and the C-Stick asked */
+	BoardCam *c = board_cam();
+	c->yaw += (vs.yawT - c->yaw) * .25f; c->pitch += (vs.pitchT - c->pitch) * .25f;
+	/* the panel: lay out, run the chosen control, find the focus and scroll */
+	build_panel(P_LAYOUT);
+	if (act_pending) { build_panel(P_ACT); act_pending = false; build_panel(P_LAYOUT); }
+	float maxScroll = fmaxf(0, vs.contentH - L.CH);
+	Item *f = focused();
+	if (!f) { for (int i = 0; i < nitems; i++) if (items[i].pref && !items[i].disabled) { f = &items[i]; break; } if (!f) for (int i = 0; i < nitems; i++) if (!items[i].disabled) { f = &items[i]; break; } if (f) snprintf(vs.focusKey, sizeof vs.focusKey, "%s", f->key); }
+	float ns = fminf(fmaxf(vs.scroll, 0), maxScroll);
+	if (f && vs.focus == F_PANEL && !vs.dragScroll && !vs.pointer) { if (f->y - ns < 8) ns = fmaxf(0, f->y - 40); else if (f->y + f->h - ns > L.CH - 8) ns = fminf(maxScroll, f->y + f->h - L.CH + 40); }
+	vs.scroll = ns;
+}
+static void selection_highlights(Highlight *hl, int *n, int cap) {
+	if (!S) return;
+	/* start zones, as the PC shows them: every army's, the one being placed stronger */
+	if (S->phase == PH_LOBBY || S->phase == PH_MAP || S->phase == PH_DRAFT || S->phase == PH_DEPLOY) {
+		int seats[HB_MAXP], ns = S->phase == PH_DEPLOY ? deploySeats(S, seats) : 0;
+		for (int i = 0; i < S->zones.n && *n < cap; i++) {
+			int z = S->zones.seat[i]; bool strong = false;
+			for (int j = 0; j < ns; j++) if (seats[j] == z && ctl(z) && !isBot(S, z) && !S->deploy_ready[z]) strong = true;
+			hl[*n] = (Highlight){ S->zones.key[i], HL_ZONE, (u8)z, strong }; (*n)++;
+		}
+	}
+	if (S->phase == PH_BATTLE) {
+		int si = unit_idx(vs.sel);
+		if (si >= 0 && S->units[si].hp > 0 && S->units[si].k != HNONE && ctl(S->units[si].o)) {
+			const Turn *t = &S->turn;
+			if (!t->attacking && !t->moved[si] && t->seat == S->units[si].o) {
+				static MoveOpts mo; moveOpts(S, si, &mo);
+				for (int i = 0; i < mo.ndest && *n < cap; i++) { hl[*n].k = mo.node[mo.dest[i]].k; hl[*n].kind = HL_MOVE; (*n)++; }
+			}
+			if (t->seat == S->units[si].o) { static Targets tg; targetsFor(S, si, &tg); for (int i = 0; i < tg.n && *n < cap; i++) { hl[*n].k = tg.k[i]; hl[*n].kind = tg.what[i] == 2 ? HL_MEND : HL_ATTACK; (*n)++; } }
+			if (*n < cap) { hl[*n].k = S->units[si].k; hl[*n].kind = HL_SELECT; (*n)++; }
+		}
+	}
+	if ((vs.focus == F_BOARD || vs.pointerOnBoard) && vs.cur != HNONE && *n < cap) { hl[*n].k = vs.cur; hl[*n].kind = HL_CURSOR; (*n)++; }
+}
+void ui_draw(float now) {
+	NOW = now;
+	if (S && vs.screen != SCR_MENU) {
+		static Highlight hl[1200]; int nhl = 0;
+		selection_highlights(hl, &nhl, 1200);
+		board_draw(0, 0, L.dock ? L.BW : L.SW, L.CH, hl, nhl, now);
+		dice3d_draw(0, 0, L.dock ? L.BW : L.SW, L.CH, now);
+		board_overlay_2d(now);
+	} else if (!S || vs.screen != SCR_GAME) {
+		/* the title, beside the panel */
+		float w = L.dock ? L.BW : L.SW - L.PW;
+		gfx_rect(0, 0, w, L.CH, rgba(6, 6, 8, 184));
+	}
+	draw_hud();
+	/* the panel */
+	float px = panelX();
+	if (L.dock || vs.drawer > .01f) {
+		if (!L.dock) gfx_rect_h(px - 14, 0, 14, L.CH, rgba(0, 0, 0, 0), rgba(0, 0, 0, 140));
+		gfx_rect_v(px, 0, L.PW, L.CH, rgba(26, 46, 50, 247), rgba(14, 22, 26, 250));
+		gfx_rect_v(px, 0, L.PW, L.CH * .4f, rgba(40, 72, 74, 89), rgba(40, 72, 74, 0));
+		gfx_rect(px, 0, 1, L.CH, rgba(200, 208, 220, 140)); gfx_rect(px + 1, 0, 1, L.CH, rgba(10, 13, 16, 255));
+		gfx_scissor(px, 0, L.PW, L.CH);
+		build_panel(P_DRAW);
+		/* content hidden above or below fades out instead of stopping on a hard line */
+		if (vs.scroll > 1) gfx_rect_v(px, 0, L.PW - 8, 18, rgba(24, 42, 46, 250), rgba(24, 42, 46, 0));
+		if (vs.scroll < vs.contentH - L.CH - 1) gfx_rect_v(px, L.CH - 18, L.PW - 8, 18, rgba(14, 22, 26, 0), rgba(14, 22, 26, 250));
+		if (vs.contentH > L.CH) { float h = fmaxf(24, L.CH * L.CH / vs.contentH), y = vs.scroll / (vs.contentH - L.CH) * (L.CH - h); gfx_rrect_v(px + L.PW - 6, y + 2, 4, h - 4, 2, rgba(201, 210, 238, 115), rgba(201, 210, 238, 115)); }
+		gfx_scissor_off();
+	}
+	if (vs.menuOpen) draw_menu();
+	else if (vs.detail >= 0) draw_detail(vs.detail);
+	else if (vs.focus == F_PANEL && !vs.pointerOnBoard) {
+		Item *f = focused();
+		if (f && f->card >= 0 && (vs.screen == SCR_ROSTER || (S && S->phase == PH_DRAFT))) draw_detail(f->card);
+	}
+	draw_toast();
+}
+int ui_hints(char h[][48]) {
+	int n = 0;
+#define H(s) snprintf(h[n++], 48, "%s", s)
+	if (vs.ime || vs.settings) return 0;
+	if (vs.menuOpen) { H("S:Point"); H("A:Choose"); H("B:Close"); return n; }
+	if (vs.detail >= 0) { H("B:Close"); return n; }
+	if (vs.focus == F_PANEL) {
+		Item *it = focused();
+		H("S:Point"); H(it && it->sel ? "A:Change" : "A:Choose");
+		if (S && !panelOpenScreen()) H(L.dock ? "Y:Board" : "Y:Close panel");
+		else if (vs.screen != SCR_MENU) H("B:Back");
+		H("ST:Menu"); return n;
+	}
+	if (!S) { H("S:Point"); H("A:Choose"); H("ST:Menu"); return n; }
+	const char *p = L.dock ? "Y:Panel" : (vs.drawerOpen ? "Y:Close panel" : "Y:Open panel");
+	if (S->phase == PH_MAP && game_is_host()) { H("A:Build"); H("X:Lower"); H("L/R:Turn"); H(p); H("ST:Menu"); return n; }
+	if (S->phase == PH_DEPLOY) { H("A:Place / pick up"); H("L/R:Turn"); H("Z:Zoom"); H(p); H("ST:Menu"); return n; }
+	if (S->phase == PH_BATTLE && S->turn.stage == ST_PLAY && ctl(S->turn.seat)) { H("A:Select / move / attack"); H("B:Cancel"); H("X:End turn"); H(p); H("ST:Menu"); return n; }
+	H("S:Point"); H("L/R:Turn"); H("Z:Zoom"); H("C:Tilt"); H(p);
+	return n;
+#undef H
+}

@@ -1,0 +1,29 @@
+wait 150
+snap h_lobby
+press A
+until draft 3000
+wait 20
+snap h_draft
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+press A
+wait 30
+wait 60
+snap h_after
+quit

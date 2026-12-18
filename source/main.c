@@ -1,0 +1,142 @@
+/****************************************************************************
+* Hexbound Legends for GameCube
+*
+* The hex-terrain skirmish game by a friend, for Windows, macOS and the PS Vita,
+* as a native GameCube program: the rules and the bots in C (checked against the
+* PC game's own code), the battlefield and its sculpted miniatures in 3D on the
+* graphics chip, and the System look of the other GameCube apps.
+*
+* Two threads:
+*   the interface thread (this one): the video, the controllers, the pointer,
+*     the panel, Settings and the keyboard; it draws every frame, so the picture
+*     and the pointer keep moving while a bot is thinking
+*   the game thread (game.c): the actions, the bots, saving
+****************************************************************************/
+#include <gccore.h>
+#include <ogc/lwp_watchdog.h>
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "app.h"
+#include "assets.h"
+#include "audio.h"
+#include "dice3d.h"
+#include "board3d.h"
+#include "dolload.h"
+#include "game.h"
+#include "gfx.h"
+#include "input.h"
+#include "osk.h"
+#include "settings.h"
+#include "ui.h"
+#include "net/net.h"
+#include "net/storage.h"
+#include "netws.h"
+
+const char app_version[] = "1.0";
+
+static volatile bool exit_requested, video_changed;
+static float hover_anim;
+static bool data_missing;
+
+void app_request_exit(void) { exit_requested = true; }
+void app_video_changed(void) { video_changed = true; }
+static double now_ms(void) { return ticks_to_microsecs(gettime()) / 1000.0; }
+
+/* =================================================== Exit to Launcher */
+
+#define PSOSDLOADID 0x7c6000a6   /* the PSO SD loader's mark at 0x80001800 */
+void dol_before_jump(void) { gfx_shutdown(); }
+static void exit_to_launcher(void) {
+	char err[200];
+	const char *name = settings_launcher_current();
+	if (name[0]) {
+		char path[80];
+		snprintf(path, sizeof(path), "sd:/%s", name);
+		dol_launch(path, err, sizeof(err));
+	}
+#ifdef GEKKO
+	int *psoid = (int *)0x80001800;
+	if (psoid[0] == PSOSDLOADID) { dol_before_jump(); ((void (*)(void))0x80001800)(); }
+#endif
+	dol_before_jump();
+	SYS_ResetSystem(SYS_HOTRESET, 0, 0);
+}
+
+/* ===================================================== the interface */
+
+static void draw_hints(void) {
+	char h[8][48]; int n;
+	if (settings_is_open()) { n = 3; snprintf(h[0], 48, "S:Point"); snprintf(h[1], 48, "A:Change"); snprintf(h[2], 48, "B:Close"); }
+	else if (osk_is_open()) { n = 5; snprintf(h[0], 48, "A:Type"); snprintf(h[1], 48, "B:Delete"); snprintf(h[2], 48, "X:Space"); snprintf(h[3], 48, "Z:Cancel"); snprintf(h[4], 48, "ST:Done"); }
+	else if (data_missing) { n = 1; snprintf(h[0], 48, "B:Exit to Launcher"); }
+	else n = ui_hints(h);
+	float W = gfx_width();
+	gfx_rect_v(-200, 440, W + 400, 60, rgba(4, 4, 6, 210), rgba(4, 4, 6, 235));
+	gfx_rect(-200, 440, W + 400, 1, rgba(200, 210, 230, 50));
+	gfx_hints((const char (*)[48])h, n, 460);
+}
+static void draw_missing(void) {
+	float c = gfx_width() / 2;
+	gfx_text(c, 200, "Hexbound Legends", 24, C_TEXT, 1, 0);
+	gfx_text(c, 236, "The game's data file (hexbound.dat) wasn't found.", 13, rgba(255, 92, 124, 255), 1, 0);
+	gfx_text(c, 258, "Copy the whole hexbound folder from the download to your SD card's apps folder.", 12, C_SOFT, 1, gfx_width() - 60);
+}
+
+int app_main(int argc, char **argv) {
+	storage_init();
+	if (argc > 0 && argv && argv[0]) storage_set_program(argv[0]);
+	settings_load();
+	AppSettings s = settings_get();
+	gfx_init(&s.video);
+	input_init();
+	net_start();
+	char path[300]; storage_path(path, sizeof path, "hexbound.dat");
+	data_missing = !assets_open(path);
+	board_init();
+	dice3d_init();
+	ws_global_init();
+	audio_init();
+	{ AppSettings a = settings_get(); audio_set_volume(a.music / 10.f, a.sfx / 10.f); }
+	game_init();
+	ui_init();
+#ifdef GEKKO
+	LWP_SetThreadPriority(LWP_GetSelf(), 80);   /* the picture and the controls come first */
+#endif
+	game_start_thread();
+	while (!exit_requested) {
+		s = settings_get();
+		float now = (float)now_ms();
+		input_update(gfx_width(), s.pointer_speed);
+		input_game_block(settings_is_open() || osk_is_open());
+		if (settings_is_open()) settings_update();
+		else if (osk_is_open()) osk_update();
+		else if (data_missing && (input_down() & PAD_BUTTON_B)) app_request_exit();
+		if (video_changed) { video_changed = false; AppSettings v = settings_get(); gfx_set_video(&v.video); ui_video_changed(); }
+		if (!data_missing) ui_update(now);
+		if (ui_quit()) app_request_exit();
+
+		gfx_begin();
+		gfx_backdrop();
+		if (data_missing) draw_missing(); else ui_draw(now);
+		draw_hints();
+		settings_draw();
+		osk_draw();
+		bool modal = settings_is_open() || osk_is_open();
+		hover_anim += (((ui_pointer_hover() && !modal) ? 1.0f : 0.0f) - hover_anim) * 0.25f;
+		if (ui_pointer_shown() || modal || data_missing) gfx_pointer(input_px(), input_py(), input_press(), hover_anim);
+		if (s.show_fps) gfx_fps_draw();
+		gfx_end();
+	}
+	gfx_sync();
+	game_stop();
+	audio_shutdown();
+	settings_save();
+	exit_to_launcher();
+	return 0;
+}
+#ifdef GEKKO
+int main(int argc, char **argv) { return app_main(argc, argv); }
+#endif

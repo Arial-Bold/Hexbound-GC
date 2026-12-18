@@ -1,0 +1,33 @@
+wait 20
+point 700 300
+wait 4
+press DOWN
+wait 3
+press DOWN
+wait 3
+press DOWN
+wait 3
+press DOWN
+wait 3
+press DOWN
+wait 3
+snap menu_watch
+press A
+until draft 4000
+wait 30
+snap draft
+until deploy 30000
+wait 10
+snap deploy
+until battle 60000
+wait 300
+snap battle
+press START
+wait 8
+snap startmenu
+press B
+wait 4
+press Z
+wait 30
+snap battle_zoom
+quit

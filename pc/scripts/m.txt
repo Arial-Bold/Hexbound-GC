@@ -1,0 +1,6 @@
+wait 30
+snap menu
+point 700 300
+wait 4
+snap menu_hover
+quit

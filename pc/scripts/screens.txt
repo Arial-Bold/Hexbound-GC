@@ -1,0 +1,25 @@
+wait 15
+press A
+wait 10
+snap s_newgame
+press B
+wait 6
+press DOWN
+wait 3
+press A
+wait 15
+snap s_online
+press A
+wait 30
+snap s_hosting
+press START
+wait 6
+press DOWN
+wait 3
+press DOWN
+wait 3
+snap s_startmenu
+press A
+wait 10
+snap s_settings
+quit
