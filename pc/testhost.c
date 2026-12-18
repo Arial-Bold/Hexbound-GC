@@ -11,6 +11,7 @@
 #include "pcemu.h"
 #include "game.h"
 #include "settings.h"
+#include "board3d.h"
 void input_warp(float x, float y);
 int app_main(int argc, char **argv);
 static FILE *script; static int wait_n, held_n; static u16 held_btn; static long frame;
@@ -39,7 +40,7 @@ void pcemu_vsync(void) {
 		if (!strcmp(cmd, "point")) { input_warp((float)atof(a), (float)atof(b)); wait_n = 2; return; }
 		if (!strcmp(cmd, "press")) { held_btn = (u16)btn(a); held_n = 2; return; }
 		if (!strcmp(cmd, "hold")) { held_btn = (u16)btn(a); held_n = atoi(b); return; }
-		if (!strcmp(cmd, "snap")) { char p[300]; snprintf(p, sizeof p, "pc/shots/%s.ppm", a); pcemu_save_ppm(p, settings_get().video.widescreen); fprintf(stderr, "[test] %s saved (frame %ld)\n", a, frame); continue; }
+		if (!strcmp(cmd, "snap")) { char p[300]; snprintf(p, sizeof p, "pc/shots/%s.ppm", a); pcemu_save_ppm(p, settings_get().video.widescreen); { const HbState *v = game_view(); int nu = 0; if (v) for (int i = 0; i < v->nunits; i++) if (v->units[i].hp > 0 && v->units[i].k != HNONE) nu++; fprintf(stderr, "[test] %s saved (frame %ld) terrain+scenery tris %d, figures on board %d\n", a, frame, board_tris(), nu); } continue; }
 		if (!strcmp(cmd, "until")) { until_phase = phase_of(a); until_max = b[0] ? atoi(b) : 20000; return; }
 		if (!strcmp(cmd, "quit")) exit(0);
 	}

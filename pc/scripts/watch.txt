@@ -27,7 +27,7 @@ wait 8
 snap startmenu
 press B
 wait 4
-press Z
+hold R 40
 wait 30
 snap battle_zoom
 quit

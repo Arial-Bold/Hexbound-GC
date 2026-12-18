@@ -73,10 +73,19 @@ static void draw_hints(void) {
 	else if (osk_is_open()) { n = 5; snprintf(h[0], 48, "A:Type"); snprintf(h[1], 48, "B:Delete"); snprintf(h[2], 48, "X:Space"); snprintf(h[3], 48, "Z:Cancel"); snprintf(h[4], 48, "ST:Done"); }
 	else if (data_missing) { n = 1; snprintf(h[0], 48, "B:Exit to Launcher"); }
 	else n = ui_hints(h);
-	float W = gfx_width();
-	gfx_rect_v(-200, 440, W + 400, 60, rgba(4, 4, 6, 210), rgba(4, 4, 6, 235));
-	gfx_rect(-200, 440, W + 400, 1, rgba(200, 210, 230, 50));
-	gfx_hints((const char (*)[48])h, n, 460);
+	/* a floating pill at the bottom, inside the overscan margin: centred under the board
+	 * (beside the panel), or under the whole screen while Settings or the keyboard is open */
+	if (n <= 0) return;
+	float W = gfx_width(), sx = gfx_safe_x(), sy = gfx_safe_y(), x0 = sx + 10, x1 = W - sx - 10;
+	if (!settings_is_open() && !osk_is_open() && !data_missing) ui_hint_area(&x0, &x1);
+	float aw = x1 - x0, ph = 30, y = 480 - sy - 10 - ph;
+	float w = gfx_hints_width((const char (*)[48])h, n, aw - 36) + 36;
+	if (w > aw) w = aw;
+	float x = x0 + aw / 2 - w / 2;
+	gfx_float_shadow(x, y, w, ph, ph / 2);
+	gfx_rrect_v(x, y, w, ph, ph / 2, rgba(16, 22, 28, 228), rgba(8, 11, 15, 236));
+	gfx_outline(x, y, w, ph, ph / 2, 1, rgba(200, 210, 230, 60));
+	gfx_hints_at((const char (*)[48])h, n, x + w / 2, y + ph / 2, w - 36);
 }
 static void draw_missing(void) {
 	float c = gfx_width() / 2;
@@ -121,9 +130,9 @@ int app_main(int argc, char **argv) {
 		gfx_begin();
 		gfx_backdrop();
 		if (data_missing) draw_missing(); else ui_draw(now);
-		draw_hints();
 		settings_draw();
 		osk_draw();
+		draw_hints();   /* last, so it stays bright over Settings and the keyboard */
 		bool modal = settings_is_open() || osk_is_open();
 		hover_anim += (((ui_pointer_hover() && !modal) ? 1.0f : 0.0f) - hover_anim) * 0.25f;
 		if (ui_pointer_shown() || modal || data_missing) gfx_pointer(input_px(), input_py(), input_press(), hover_anim);

@@ -22,7 +22,7 @@ void pc_aram_dma(u32 dir, void *mem, u32 aaddr, u32 len) {
 	else memcpy(mem, aram + aaddr, len);
 }
 
-struct aesndpb_t { AESNDVoiceCallback cb; const void *buf; u32 len, freq, fmt; int playing, stream; u16 vl, vr; };
+struct aesndpb_t { AESNDVoiceCallback cb; const void *buf; u32 len, freq, fmt; int playing, stream, looped; u16 vl, vr; };
 static struct aesndpb_t pbs[4]; static int npb;
 static FILE *wav; static long wav_frames;
 static void wav_close(void) {
@@ -51,7 +51,9 @@ static void *dsp_main(void *a) {
 					wav_frames += frames; fflush(wav);
 				}
 				played += (double)frames / p->freq;
-				if (p->stream && p->cb) p->cb(p, VOICE_STATE_STREAM); else { p->playing = 0; break; }
+				/* as libaesnd: the stream callback runs, then a voice that isn't looped stops */
+				if (p->stream && p->cb) p->cb(p, VOICE_STATE_STREAM);
+				if (!p->looped) { p->playing = 0; break; }
 				frames = p->len / (p->fmt == VOICE_STEREO16 ? 4 : 2);
 				if (!frames) break;
 			}
@@ -79,4 +81,4 @@ void AESND_SetVoiceStream(AESNDPB *pb, bool s) { pb->stream = s; }
 void AESND_SetVoiceVolume(AESNDPB *pb, u16 l, u16 r) { pb->vl = l; pb->vr = r; }
 void AESND_SetVoiceBuffer(AESNDPB *pb, const void *b, u32 len) { pb->buf = b; pb->len = len; }
 void AESND_SetVoiceStop(AESNDPB *pb, bool s) { if (s) pb->playing = 0; }
-void AESND_PlayVoice(AESNDPB *pb, u32 fmt, const void *b, u32 len, u32 freq, u32 delay, bool looped) { (void)delay; (void)looped; pb->fmt = fmt; pb->buf = b; pb->len = len; pb->freq = freq; pb->playing = 1; }
+void AESND_PlayVoice(AESNDPB *pb, u32 fmt, const void *b, u32 len, u32 freq, u32 delay, bool looped) { (void)delay; pb->looped = looped; pb->fmt = fmt; pb->buf = b; pb->len = len; pb->freq = freq; pb->playing = 1; }

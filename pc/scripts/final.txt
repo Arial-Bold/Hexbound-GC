@@ -6,7 +6,7 @@ wait 3
 press A
 until battle 60000
 wait 240
-press Z
+hold R 40
 wait 30
 snap f_zoom
 wait 120

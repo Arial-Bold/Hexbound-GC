@@ -5,6 +5,7 @@
 #include <gccore.h>
 #include <math.h>
 #include <ogc/aram.h>
+#include <ogc/arqueue.h>
 #include <ogc/lwp_watchdog.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,23 +46,15 @@ static bool clip_parse(const u8 *b, Clip *c) {
 
 /* ------------------------------------------------------------ ARAM */
 #ifdef GEKKO
-#include <ogc/machine/processor.h>
-#define DSP_CSR (*(volatile u16 *)0xCC00500A)
-static bool wait_idle(void) { for (int k = 0; k < 400000; k++) if (!AR_GetDMAStatus()) return true; return false; }
+/* through libogc's ARAM queue, the same one AESND streams its voices through, so the two
+ * never start a transfer on top of each other (called from the loader and mixer threads) */
 static bool dma(u32 dir, void *mram, u32 aram, u32 len) {
-	for (u32 off = 0; off < len; off += 4096) {
-		u32 n = len - off < 4096 ? len - off : 4096, level;
-		_CPU_ISR_Disable(level);
-		bool ok = wait_idle();
-		if (ok) {
-			bool flagged = (DSP_CSR & 0x0020) != 0;
-			AR_StartDMA(dir, (u32)MEM_VIRTUAL_TO_PHYSICAL((char *)mram + off), aram + off, n);
-			ok = wait_idle();
-			if (ok && !flagged) DSP_CSR = (u16)((DSP_CSR & (u16)~(0x0080 | 0x0008)) | 0x0020);
-		}
-		_CPU_ISR_Restore(level);
-		if (!ok) return false;
-	}
+	static ARQRequest req;
+	static mutex_t m = LWP_MUTEX_NULL;
+	if (m == LWP_MUTEX_NULL) LWP_MutexInit(&m, false);
+	LWP_MutexLock(m);
+	ARQ_PostRequest(&req, 0x48425344, dir == AR_MRAMTOARAM ? ARQ_MRAMTOARAM : ARQ_ARAMTOMRAM, ARQ_PRIO_LO, aram, (u32)MEM_VIRTUAL_TO_PHYSICAL(mram), len);
+	LWP_MutexUnlock(m);
 	return true;
 }
 #else
@@ -232,8 +225,7 @@ static void *mixer_main(void *arg) {
 
 void audio_init(void) {
 	LWP_MutexInit(&lock, false);
-	if (!AR_CheckInit()) AR_Init(NULL, 0);
-	AESND_Init();
+	AESND_Init();   /* (it sets up ARAM and its queue, which the songs use too) */
 	AESND_Pause(false);
 	memset(quiet, 0, sizeof quiet); DCFlushRange(quiet, sizeof quiet);
 	pb = AESND_AllocateVoice(voice_cb);
@@ -243,7 +235,9 @@ void audio_init(void) {
 	LWP_CreateThread(&load_thread, loader_main, NULL, NULL, 32 * 1024, 40);
 	AESND_SetVoiceStream(pb, true);
 	AESND_SetVoiceVolume(pb, 255, 255);
-	AESND_PlayVoice(pb, VOICE_STEREO16, quiet, CHUNK * 4, RATE, 0, false);
+	/* looped: a streaming voice must be, or AESND stops it when its first buffer runs out
+	 * instead of moving on to the buffer the callback hands it */
+	AESND_PlayVoice(pb, VOICE_STEREO16, quiet, CHUNK * 4, RATE, 0, true);
 }
 void audio_shutdown(void) {
 	if (!running) return;

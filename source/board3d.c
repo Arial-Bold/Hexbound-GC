@@ -557,10 +557,15 @@ static float vx0, vy0, vw = 640, vh = 440;   /* the board's part of the screen *
 BoardCam *board_cam(void) { return &cam; }
 void board_cam_reset(void) { cam.yaw = -18; cam.pitch = 48; cam.zoom = 1; cam.panx = cam.pany = 0; }
 static float fit_D, fit_offx, fit_offy;
+/* the parts of the picture covered by the interface (the floating panel, the hints, the
+ * labels): the board fits, centres and is kept in view inside what's left */
+static float ins_l, ins_t, ins_r, ins_b;
+void board_set_insets(float l, float t, float r, float b) { ins_l = l; ins_t = t; ins_r = r; ins_b = b; }
 static void fit_cam(float yaw, float p, float asp, float Rw, float th) {
 	/* the PC game's fitCam: the distance that fits the whole board, and how far to shift it */
-	float top = 24, bot = 24, side = 20;
-	float ay = 1 - 2 * top / vh, by = -1 + 2 * bot / vh, ax = 1 - 2 * side / vw, span = fmaxf(.2f, ay - by);
+	float top = 24 + ins_t, bot = 24 + ins_b, sl = 20 + ins_l, sr = 20 + ins_r;
+	float ay = 1 - 2 * top / vh, by = -1 + 2 * bot / vh, span = fmaxf(.2f, ay - by);
+	float xl = -1 + 2 * sl / vw, xr = 1 - 2 * sr / vw; if (xr - xl < .2f) { float m = (xl + xr) / 2; xl = m - .1f; xr = m + .1f; }
 	float cp = cosf(p), sp = sinf(p), cy = cosf(yaw), sy = sinf(yaw);
 	float fx = -sy * cp, fy = -sp, fz = -cy * cp; float rx = -fz, rz = fx; float rl = hypotf(rx, rz); if (rl < 1e-6f) rl = 1; rx /= rl; rz /= rl;
 	float ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
@@ -585,10 +590,10 @@ static void fit_cam(float yaw, float p, float asp, float Rw, float th) {
 			float X = (vxx * rx + vzz * rz) / (zz * th * asp), Y = (vxx * ux + vyy * uy + vzz * uz) / (zz * th);
 			x0 = fminf(x0, X); x1 = fmaxf(x1, X); y0 = fminf(y0, Y); y1 = fmaxf(y1, Y);
 		}
-		if (ok && x1 - x0 <= 2 * ax && y1 - y0 <= span) { hi = m; ex0 = x0; ex1 = x1; ey0 = y0; ey1 = y1; } else lo = m;
+		if (ok && x1 - x0 <= xr - xl && y1 - y0 <= span) { hi = m; ex0 = x0; ex1 = x1; ey0 = y0; ey1 = y1; } else lo = m;
 	}
 	float yc = (ey0 + ey1) / 2, yt = (ay + by) / 2, xc = (ex0 + ex1) / 2;
-	fit_D = hi; fit_offy = (yt - yc) * vh / 2; fit_offx = xc * vw / 2;
+	fit_D = hi; fit_offy = (yt - yc) * vh / 2; fit_offx = (xc - (xl + xr) / 2) * vw / 2;
 }
 static float eye[3];
 static void update_cam(void) {
@@ -1375,7 +1380,8 @@ bool board_project(HKey k, float lift, float *sx, float *sy) {
 void board_focus(HKey k) {
 	float sx, sy;
 	if (!board_project(k, 0, &sx, &sy)) return;
-	float cx = vx0 + vw / 2, cy = vy0 + vh / 2, mx = vw * .32f, my = vh * .3f;
+	float uw = vw - ins_l - ins_r, uh = vh - ins_t - ins_b;
+	float cx = vx0 + ins_l + uw / 2, cy = vy0 + ins_t + uh / 2, mx = uw * .32f, my = uh * .3f;
 	if (sx < cx - mx) cam.panx += (cx - mx) - sx; else if (sx > cx + mx) cam.panx -= sx - (cx + mx);
 	if (sy < cy - my) cam.pany += (cy - my) - sy; else if (sy > cy + my) cam.pany -= sy - (cy + my);
 }

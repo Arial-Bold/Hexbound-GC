@@ -14,10 +14,10 @@ snap v_deploy
 until battle 60000
 wait 260
 snap v_battle
-press Z
+hold R 40
 wait 30
 snap v_zoom
-press Z
+hold L 60
 wait 20
 press L
 wait 40

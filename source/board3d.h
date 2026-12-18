@@ -20,6 +20,7 @@ HKey board_pick(float px, float py);        /* the hex under a point of the scre
 bool board_project(HKey k, float lift, float *sx, float *sy);   /* where a hex's top shows on screen */
 BoardCam *board_cam(void);
 void board_cam_reset(void);
+void board_set_insets(float left, float top, float right, float bottom);   /* screen units the interface covers */
 void board_focus(HKey k);                    /* pan so this hex is in view */
 bool board_animating(void);                  /* figures still moving */
 int  board_tris(void);                       /* triangles in the terrain (the detail setting) */

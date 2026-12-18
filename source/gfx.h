@@ -19,12 +19,19 @@ typedef struct { int resolution, widescreen, full_width, overscan; } VideoSettin
 void  gfx_init(const VideoSettings *v);
 void  gfx_set_video(const VideoSettings *v);   /* a changed setting: the mode and the layout follow */
 void  gfx_shutdown(void);
-float gfx_width(void);                         /* 640 or 854 */
+float gfx_width(void);
+float gfx_safe_x(void);                       /* overscan: how far the interface keeps in from the sides */
+float gfx_safe_y(void);                       /* ...and from the top and bottom */
+float gfx_hints_width(const char hints[][48], int n, float maxw);
+void  gfx_hints_at(const char hints[][48], int n, float cx, float y, float maxw);   /* centred on cx */                         /* 640 or 854 */
 bool  gfx_progressive(void);
 
 /* a frame: begin, draw, end (waits for the TV) */
 void  gfx_begin(void);
 void  gfx_end(void);
+/* the one shadow every floating layer uses (panel, hints, chips, popups) */
+#define gfx_float_shadow(x, y, w, h, r) gfx_shadow((x), (y) + 3, (w), (h), (r), 10, rgba(0, 0, 0, 130))
+void  gfx_button(int id, float x, float y, float size, float alpha);   /* a controller button icon (ui_buttons.h) */
 void  gfx_sync(void);                         /* wait for the GPU to finish everything sent */
 void  gfx_stats(float *fps, float *cpu_ms, float *wait_ms);
 void  gfx_fps_draw(void);                     /* the frame-rate counter, top right */

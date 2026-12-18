@@ -225,11 +225,13 @@ static void change(int d, bool by_a) {
 
 /* the panel's geometry, for drawing and for the pointer */
 #define PW 480
-#define PH 418
 static float px0(void) { return gfx_width() / 2 - PW / 2; }
-#define PY0 30
-#define PITCH 26.5f
-#define RH 25
+/* top to just above the hints pill, inside the overscan margin; the rows close up a little
+ * when a large overscan leaves less room, so the help box always fits */
+#define PY0 (gfx_safe_y() + 8)
+#define PH (480 - gfx_safe_y() - 10 - 30 - 8 - PY0)
+#define PITCH fminf(26.5f, (PH - 38 - 66) / (float)S_ROWS)
+#define RH (PITCH - 1.5f)
 
 void settings_update(void) {
 	if (!open_) return;

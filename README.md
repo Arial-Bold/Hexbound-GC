@@ -131,3 +131,7 @@ Both print PASS when each side has taken a seat and drafted against the other.
     bake/            builds hexbound.dat from the game's own three.js and sound code
     tools/           gen_data.py (the C tables), make_banner.py
     pc/              the PC test build
+
+## Credits
+
+- Controller button icons: SmashWiki, "Button icons (GCN)" by Toomai Glittershine, CC BY-SA 4.0 (see tools/buttons/CREDITS.txt).

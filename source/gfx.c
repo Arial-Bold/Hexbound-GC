@@ -2,6 +2,7 @@
  * come from BrainBox (ui.c); the pointer from CubeBrowser. */
 #include "gfx.h"
 #include "ui_assets.h"
+#include "ui_buttons.h"
 #include <ogc/lwp_watchdog.h>
 #include <malloc.h>
 #include <math.h>
@@ -17,6 +18,7 @@ static GXRModeObj *rmode = &mode;
 static VideoSettings vset;
 static volatile u32 frames;
 static void on_draw_done(void);
+static GXTexObj tex_buttons;
 static GXTexObj tex_font_small, tex_font_large;
 
 Color color_alpha(Color c, float k) { if (k < 0) k = 0; if (k > 1) k = 1; c.a = (u8)(c.a * k); return c; }
@@ -98,6 +100,7 @@ void gfx_init(const VideoSettings *v) {
 	GX_CopyDisp(xfb[0], GX_TRUE);
 	tex_init(&tex_font_small, font_small.tex, font_small.w, font_small.h, GX_TF_I8);
 	tex_init(&tex_font_large, font_large.tex, font_large.w, font_large.h, GX_TF_I8);
+	tex_init(&tex_buttons, btn_atlas, btn_atlas_w, btn_atlas_h, GX_TF_RGB5A3);
 }
 
 void gfx_set_video(const VideoSettings *v) {
@@ -129,12 +132,14 @@ u32 gfx_frames(void) { return frames; }
 /* the visible part of the layout */
 static float vl, vt, vr, vb;
 static void view_bounds(void) {
+	/* the layout always fills the whole picture at its own size; overscan no longer shrinks
+	 * everything, it only moves the interface in from the edges (gfx_safe_x / gfx_safe_y) */
 	float w = vset.widescreen ? 640.0f * 4.0f / 3.0f : 640.0f, h = 480.0f;
-	float k = 1.0f - vset.overscan / 100.0f;
-	w /= k; h /= k;
 	float c = gfx_width() / 2;
 	vl = c - w / 2; vr = c + w / 2; vt = 240 - h / 2; vb = 240 + h / 2;
 }
+float gfx_safe_x(void) { return gfx_width() * vset.overscan / 200.0f; }
+float gfx_safe_y(void) { return 480.0f * vset.overscan / 200.0f; }
 float gfx_pixel_w(void) { return (vr - vl) / rmode->fbWidth; }
 float gfx_pixel_h(void) { return (vb - vt) / rmode->efbHeight; }
 
@@ -294,7 +299,7 @@ void gfx_end(void) {
 void gfx_stats(float *fps, float *cpu_ms, float *wait_ms) { if (fps) *fps = fps_avg; if (cpu_ms) *cpu_ms = cpu_avg; if (wait_ms) *wait_ms = gpu_wait_avg; }
 void gfx_fps_draw(void) {
 	char b[48]; snprintf(b, sizeof b, "%.0f fps  cpu %.1f ms", fps_avg, cpu_avg);
-	float w = gfx_text_width(b, 12) + 16, x = vl + 12, y = vt + 40;   /* under the status pill, clear of the side panel */
+	float w = gfx_text_width(b, 12) + 16, x = gfx_safe_x() + 10, y = gfx_safe_y() + 44;   /* under the status pill, clear of the panel */
 	gfx_rrect_v(x, y, w, 22, 5, rgba(10, 14, 20, 200), rgba(10, 14, 20, 200));
 	Color c = fps_avg >= 57 ? rgba(150, 230, 160, 255) : fps_avg >= 40 ? rgba(240, 210, 120, 255) : rgba(245, 130, 120, 255);
 	gfx_text(x + 8, y + 4, b, 12, c, 0, 0);
@@ -302,8 +307,20 @@ void gfx_fps_draw(void) {
 
 /* ================================================================= shapes */
 
+/* Snap a rectangle's edges to whole screen pixels, at least one pixel thick. On 16:9 the
+ * 854-unit layout is drawn into 640 pixels, so a 1-unit line is 0.75 px and, left between
+ * pixels, it can miss every pixel centre and vanish (or flicker as things move). */
+static void snap_rect(float *x, float *y, float *w, float *h) {
+	float pw = gfx_pixel_w(), ph = gfx_pixel_h();
+	float x0 = floorf((*x - vl) / pw + .5f), x1 = floorf((*x + *w - vl) / pw + .5f);
+	float y0 = floorf((*y - vt) / ph + .5f), y1 = floorf((*y + *h - vt) / ph + .5f);
+	if (x1 < x0 + 1) x1 = x0 + 1;
+	if (y1 < y0 + 1) y1 = y0 + 1;
+	*x = vl + x0 * pw; *w = (x1 - x0) * pw; *y = vt + y0 * ph; *h = (y1 - y0) * ph;
+}
 void gfx_rect_v(float x, float y, float w, float h, Color top, Color bot) {
 	if (!(w > 0) || !(h > 0)) return;
+	snap_rect(&x, &y, &w, &h);
 	gfx_mode_color();
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 	vtx(x, y, top, 0, 0); vtx(x + w, y, top, 0, 0); vtx(x + w, y + h, bot, 0, 0); vtx(x, y + h, bot, 0, 0);
@@ -311,6 +328,7 @@ void gfx_rect_v(float x, float y, float w, float h, Color top, Color bot) {
 }
 void gfx_rect_h(float x, float y, float w, float h, Color l, Color r) {
 	if (!(w > 0) || !(h > 0)) return;
+	snap_rect(&x, &y, &w, &h);
 	gfx_mode_color();
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
 	vtx(x, y, l, 0, 0); vtx(x + w, y, r, 0, 0); vtx(x + w, y + h, r, 0, 0); vtx(x, y + h, l, 0, 0);
@@ -380,6 +398,7 @@ void gfx_rrect_v(float x, float y, float w, float h, float r, Color top, Color b
 }
 void gfx_outline(float x, float y, float w, float h, float r, float t, Color c) {
 	if (!(w > 0) || !(h > 0)) return;
+	snap_rect(&x, &y, &w, &h);   /* whole pixels, so the two sides of a box come out equally thick */
 	float ux = gfx_pixel_w() * 1.02f, uy = gfx_pixel_h() * 1.02f;   /* never thinner than a pixel */
 	float tx = t < ux ? ux : t, ty = t < uy ? uy : t;
 	if (2 * tx >= w || 2 * ty >= h) { gfx_rrect_v(x, y, w, h, r, c, c); return; }
@@ -546,50 +565,96 @@ static void hint_stick(float x, float cy, float d) {
 		gfx_circle(cx, cy, nr * (i + 1) / 5.0f, (i & 1) ? rgba(0x9a, 0x9b, 0xa6, 255) : rgba(0xd6, 0xd7, 0xde, 255));
 }
 
+/* the controller's own buttons, from SmashWiki's GameCube icon set, some of them animated:
+ * the sticks lean the way they're used, the D-Pad lights its arrows, L and R take turns
+ * clicking, and the face buttons dip now and then as if pressed */
+void gfx_button(int id, float x, float y, float size, float alpha) {
+	if (id < 0 || id >= BTN_COUNT) return;
+	float u0 = (float)(id % btn_cols) * btn_cell / btn_atlas_w, v0 = (float)(id / btn_cols) * btn_cell / btn_atlas_h;
+	gfx_image(&tex_buttons, x, y, size, size, rgba(255, 255, 255, (u8)(alpha * 255)), u0, v0, u0 + (float)btn_cell / btn_atlas_w, v0 + (float)btn_cell / btn_atlas_h);
+}
+static int anim_frame(int n, float per_s) { return (int)(frames / (60.0f / per_s)) % n; }
+static float hint_icon(const char *key, const char *label, float x, float cy, bool draw) {
+	const float S = 30;   /* an icon's size on screen (the art has a margin) */
+	if (!strcmp(key, "S")) {
+		static const int seq[] = { BTN_CONTROL_STICK, BTN_CONTROL_STICK_U, BTN_CONTROL_STICK_UR, BTN_CONTROL_STICK_R, BTN_CONTROL_STICK_DR, BTN_CONTROL_STICK_D, BTN_CONTROL_STICK_DL, BTN_CONTROL_STICK_L, BTN_CONTROL_STICK_UL };
+		if (draw) gfx_button(seq[anim_frame(9, 5)], x, cy - S / 2, S, 1);
+		return S;
+	}
+	if (!strcmp(key, "C")) {
+		static const int turn[] = { BTN_C_STICK, BTN_C_STICK_L, BTN_C_STICK, BTN_C_STICK_R };
+		static const int both[] = { BTN_C_STICK_L, BTN_C_STICK_R, BTN_C_STICK_U, BTN_C_STICK_D };
+		bool tilt = strstr(label, "tilt") != NULL;
+		if (draw) gfx_button(tilt ? both[anim_frame(4, 2.5f)] : turn[anim_frame(4, 3)], x, cy - S / 2, S, 1);
+		return S;
+	}
+	if (!strcmp(key, "D") || !strcmp(key, "+")) {
+		static const int seq[] = { BTN_D_PAD_U, BTN_D_PAD_R, BTN_D_PAD_D, BTN_D_PAD_L };
+		if (draw) gfx_button(seq[anim_frame(4, 3)], x, cy - S / 2, S, 1);
+		return S;
+	}
+	if (!strcmp(key, "L/R")) {
+		/* both shoulders, clicking in turn */
+		int f = anim_frame(4, 2.5f);
+		if (draw) { gfx_button(f == 1 ? BTN_L_C : BTN_L, x, cy - S / 2, S, 1); gfx_button(f == 3 ? BTN_R_C : BTN_R, x + S - 2, cy - S / 2, S, 1); }
+		return S * 2 - 2;
+	}
+	int id = -1;
+	if (!strcmp(key, "A")) id = BTN_A; else if (!strcmp(key, "B")) id = BTN_B; else if (!strcmp(key, "X")) id = BTN_X;
+	else if (!strcmp(key, "Y")) id = BTN_Y; else if (!strcmp(key, "Z")) id = BTN_Z; else if (!strcmp(key, "ST")) id = BTN_START_PAUSE;
+	else if (!strcmp(key, "L")) id = BTN_L; else if (!strcmp(key, "R")) id = BTN_R;
+	if (id < 0) return -1;
+	if (draw) {
+		/* a short press about every 7 s, each button at its own moment (kept rare: it's decoration) */
+		float t = (float)((frames + (unsigned)(id * 97)) % 420), dip = t < 10 ? sinf(t / 10 * 3.14159f) : 0;
+		float k = 1 - dip * .1f;
+		if ((id == BTN_L || id == BTN_R) && dip > .3f) id = id == BTN_L ? BTN_L_C : BTN_R_C;
+		gfx_button(id, x + S * (1 - k) / 2, cy - S / 2 + S * (1 - k) / 2 + dip * 1.5f, S * k, 1);
+	}
+	return S;
+}
 static float hint_one(const char *h, float x, float cy, bool draw) {
 	char key[8] = "";
 	const char *colon = strchr(h, ':');
 	const char *label = colon ? colon + 1 : h;
 	if (colon && colon - h < 7) { memcpy(key, h, colon - h); key[colon - h] = 0; }
 	float w = 0;
-	if (!strcmp(key, "S")) {
-		if (draw) hint_stick(x, cy, 20);
-		w = 20;
-	} else if (key[0]) {
-		const char *t = !strcmp(key, "ST") ? "START" : key;
-		Color tc = rgba(0xd8, 0xda, 0xe6, 255), ring = rgba(255, 255, 255, 36);
-		bool glow = false;
-		if (!strcmp(key, "A")) { tc = rgba(0x5f, 0xe3, 0x9a, 255); ring = rgba(95, 227, 154, 97); glow = true; }
-		if (!strcmp(key, "B")) { tc = rgba(0xff, 0x5c, 0x7c, 255); ring = rgba(255, 92, 124, 97); glow = true; }
-		if (!strcmp(key, "Z")) { tc = rgba(0xb9, 0xa2, 0xff, 255); ring = rgba(185, 162, 255, 97); glow = true; }
-		if (!strcmp(key, "C")) { tc = rgba(0xff, 0xd8, 0x3a, 255); ring = rgba(255, 216, 58, 97); glow = true; }
-		if (!strcmp(key, "KB")) t = "Keyboard";
+	float iw = key[0] ? hint_icon(key, label, x, cy, draw) : -1;
+	if (iw >= 0) w = iw + 6;
+	else if (key[0]) {
+		/* anything without an icon (the keyboard): a labelled pill */
+		const char *t = !strcmp(key, "KB") ? "Keyboard" : key;
 		float pw = gfx_text_width(t, 11) + 12;
 		if (pw < 20) pw = 20;
 		if (draw) {
 			float y = cy - 10;
-			if (glow) gfx_rrect_v(x - 2, y - 2, pw + 4, 24, 12, color_alpha(ring, 0.45f), color_alpha(ring, 0.45f));
 			gfx_rrect_v(x, y, pw, 20, 10, rgba(0x3c, 0x3c, 0x46, 255), rgba(0x08, 0x08, 0x0a, 255));
-			gfx_outline(x, y, pw, 20, 10, 1, ring);
-			gfx_text(x + pw / 2, cy, t, 11, tc, 1, 0);
+			gfx_outline(x, y, pw, 20, 10, 1, rgba(255, 255, 255, 36));
+			gfx_text(x + pw / 2, cy, t, 11, rgba(0xd8, 0xda, 0xe6, 255), 1, 0);
 		}
-		w = pw;
-	}
-	if (key[0]) {
-		if (draw) for (int i = 0; i < 3; i++) gfx_circle(x + w + 4 + i * 4, cy + 1, 1.1f, rgba(0xc9, 0xcb, 0xd6, 255));
-		w += 16;
+		w = pw + 8;
 	}
 	if (draw) gfx_text(x + w, cy, label, 12, rgba(0xdf, 0xe4, 0xff, 255), 0, 0);
 	return w + gfx_text_width(label, 12);
 }
 
-void gfx_hints(const char hints[][48], int n, float y) {
-	if (n <= 0) return;
-	float W = gfx_width(), total = 0, gap = 30, maxw = W - 60;
+float gfx_hints_width(const char hints[][48], int n, float maxw) {
+	if (n <= 0) return 0;
+	float total = 0, gap = 30;
 	for (int i = 0; i < n; i++) total += hint_one(hints[i], 0, 0, false);
 	if (n > 1 && total + gap * (n - 1) > maxw) gap = fmaxf(10, (maxw - total) / (n - 1));
-	float x = W / 2 - (total + gap * (n - 1)) / 2;
+	return total + gap * (n - 1);
+}
+void gfx_hints_at(const char hints[][48], int n, float cx, float y, float maxw) {
+	if (n <= 0) return;
+	float total = 0, gap = 30;
+	for (int i = 0; i < n; i++) total += hint_one(hints[i], 0, 0, false);
+	if (n > 1 && total + gap * (n - 1) > maxw) gap = fmaxf(10, (maxw - total) / (n - 1));
+	float x = cx - (total + gap * (n - 1)) / 2;
 	for (int i = 0; i < n; i++) x += hint_one(hints[i], x, y, true) + gap;
+}
+void gfx_hints(const char hints[][48], int n, float y) {
+	gfx_hints_at(hints, n, gfx_width() / 2, y, gfx_width() - 60 - 2 * gfx_safe_x());
 }
 
 /* ------------------------------------------------------------- the pointer

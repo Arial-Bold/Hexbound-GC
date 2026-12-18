@@ -9,6 +9,7 @@ void ui_update(float now_ms);   /* once a frame, before drawing: the controls */
 void ui_draw(float now_ms);
 bool ui_quit(void);              /* Exit to Launcher was chosen */
 bool ui_pointer_shown(void);
+void ui_hint_area(float *x0, float *x1);   /* the span the hints pill centres in */
 bool ui_pointer_hover(void);
 int  ui_hints(char out[][48]);   /* the button hints for the bar at the bottom */
 void ui_video_changed(void);     /* the screen shape changed */
