@@ -1,0 +1,4 @@
+GameCube button icons from SmashWiki, "Category:Button icons (GCN)"
+https://www.ssbwiki.com/Category:Button_icons_(GCN)
+by Toomai Glittershine, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+The Start icon's lettering is recoloured for dark backgrounds by tools/make_buttons.py.
