@@ -31,10 +31,16 @@ void  gfx_begin(void);
 void  gfx_end(void);
 /* the one shadow every floating layer uses (panel, hints, chips, popups) */
 #define gfx_float_shadow(x, y, w, h, r) gfx_shadow((x), (y) + 3, (w), (h), (r), 10, rgba(0, 0, 0, 130))
+void  gfx_wordmark(float cx, float cy, float scale, Color c);   /* the baked HEXBOUND title */
+void  gfx_title(float x, float y, const char *s, float size, Color c, int align, float max_w);   /* the display face */
+float gfx_title_width(const char *s, float size);
+void  gfx_hexbar(float x, float y, float w, float h, float cut, Color top, Color bot);   /* a bar with angled ends */
+void  gfx_hexbar_line(float x, float y, float w, float h, float cut, float t, Color c);
+void  gfx_honeycomb(float x, float y, float w, float h, float r, Color line);
 void  gfx_button(int id, float x, float y, float size, float alpha);   /* a controller button icon (ui_buttons.h) */
 void  gfx_sync(void);                         /* wait for the GPU to finish everything sent */
 void  gfx_stats(float *fps, float *cpu_ms, float *wait_ms);
-void  gfx_fps_draw(void);                     /* the frame-rate counter, top right */
+void  gfx_fps_draw(float right);              /* the frame-rate counter, at the board's top right */
 void  gfx_3d_begin(float x, float y, float w, float h);   /* 3D into this part of the layout */
 void  gfx_2d(void);                                      /* and back to 2D */
 u32   gfx_frames(void);

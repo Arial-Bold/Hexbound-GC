@@ -11,6 +11,9 @@ typedef struct { const u8 *tex; u16 w, h; u8 px, ascent, descent; const UiGlyph 
 
 extern const UiFont font_small;   /* 14 px */
 extern const UiFont font_large;   /* 24 px */
+extern const UiFont font_display;
+extern const u8 wordmark_tex[];
+extern const int wordmark_w, wordmark_h; /* 32 px, Teko SemiBold: headings, names, numbers, buttons (ui_font_display.c) */
 
 
 #endif

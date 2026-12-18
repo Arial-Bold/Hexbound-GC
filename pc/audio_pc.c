@@ -43,18 +43,22 @@ static void *dsp_main(void *a) {
 		for (int i = 0; i < npb; i++) {
 			struct aesndpb_t *p = &pbs[i];
 			if (!p->playing || !p->freq) continue;
-			u32 frames = p->len / (p->fmt == VOICE_STEREO16 ? 4 : 2);
+			/* as libaesnd on GameCube: a buffer goes to the DSP in 1152-byte pieces, and the
+			 * last piece is padded with silence, so a length that isn't a multiple of 1152
+			 * plays a gap after every buffer (heard as crackling) */
+			u32 bpf = p->fmt == VOICE_STEREO16 ? 4 : 2, padded = (p->len + 1151) / 1152 * 1152;
+			u32 frames = padded / bpf;
 			while (played + (double)frames / p->freq <= el) {
 				if (wav && p->fmt == VOICE_STEREO16) {
-					const s16 *s = p->buf;
-					for (u32 k = 0; k < frames; k++) { s16 o[2] = { (s16)(s[k * 2] * p->vl / 255), (s16)(s[k * 2 + 1] * p->vr / 255) }; fwrite(o, 2, 2, wav); }
+					const s16 *s = p->buf; u32 real = p->len / bpf;
+					for (u32 k = 0; k < frames; k++) { s16 o[2] = { 0, 0 }; if (k < real) { o[0] = (s16)(s[k * 2] * p->vl / 255); o[1] = (s16)(s[k * 2 + 1] * p->vr / 255); } fwrite(o, 2, 2, wav); }
 					wav_frames += frames; fflush(wav);
 				}
 				played += (double)frames / p->freq;
 				/* as libaesnd: the stream callback runs, then a voice that isn't looped stops */
 				if (p->stream && p->cb) p->cb(p, VOICE_STATE_STREAM);
 				if (!p->looped) { p->playing = 0; break; }
-				frames = p->len / (p->fmt == VOICE_STEREO16 ? 4 : 2);
+				padded = (p->len + 1151) / 1152 * 1152; frames = padded / bpf;
 				if (!frames) break;
 			}
 		}

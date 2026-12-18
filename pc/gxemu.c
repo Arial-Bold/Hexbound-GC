@@ -341,7 +341,9 @@ static void to_screen(const OV *o, SV *s) {
 	s->iw = 1 / w; s->eyez = o->eyez;
 	memcpy(s->col, o->col, sizeof s->col); memcpy(s->tex, o->tex, sizeof s->tex);
 }
+int pcemu_fast;   /* testhost: skip drawing while it fast-forwards to a phase */
 static void raster_tri(const SV *a, const SV *b, const SV *c) {
+	if (pcemu_fast) return;
 	float area = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
 	if (fabsf(area) < 1e-9f) return;
 	/* GX: front faces are clockwise on screen */

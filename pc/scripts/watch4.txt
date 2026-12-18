@@ -1,0 +1,25 @@
+wait 20
+press DOWN
+wait 3
+press DOWN
+wait 3
+press A
+until battle 60000
+wait 30
+snap v_battle
+hold R 40
+wait 20
+snap v_zoom
+hold L 60
+press START
+wait 2
+press START
+detail 5
+wait 5
+snap v_card
+detail 40
+wait 5
+snap v_card2
+press B
+wait 10
+quit

@@ -43,7 +43,12 @@ static bool data_missing;
 
 void app_request_exit(void) { exit_requested = true; }
 void app_video_changed(void) { video_changed = true; }
-static double now_ms(void) { return ticks_to_microsecs(gettime()) / 1000.0; }
+/* milliseconds since the game started. Not since the time base began: launchers can set
+ * the time base from the real-time clock, which puts it at years of milliseconds, and a
+ * float holding that has steps of a minute, so every timer (the D-Pad's repeat, the
+ * camera's turning and zoom, animations) stood still or fired every frame on hardware */
+static u64 t_start;
+static double now_ms(void) { if (!t_start) t_start = gettime(); return ticks_to_microsecs(gettime() - t_start) / 1000.0; }
 
 /* =================================================== Exit to Launcher */
 
@@ -79,12 +84,23 @@ static void draw_hints(void) {
 	float W = gfx_width(), sx = gfx_safe_x(), sy = gfx_safe_y(), x0 = sx + 10, x1 = W - sx - 10;
 	if (!settings_is_open() && !osk_is_open() && !data_missing) ui_hint_area(&x0, &x1);
 	float aw = x1 - x0, ph = 30, y = 480 - sy - 10 - ph;
+	/* nothing may spill out of the pill: when the hints don't fit at their tightest spacing,
+	 * leave out the ones a player needs least, in this order, until they do (the panel
+	 * beside the board is narrower than the screen, and on 4:3 narrower still) */
+	static const char *drop_first[] = { "S:", "C:", "L/R:", "Y:", "Z:" };
+	while (n > 1 && gfx_hints_width((const char (*)[48])h, n, aw - 36) > aw - 36) {
+		int k = n - 1;                          /* none of those left: the last one */
+		for (int d = 0, found = 0; d < 5 && !found; d++)
+			for (int i = 0; i < n; i++) if (!strncmp(h[i], drop_first[d], strlen(drop_first[d]))) { k = i; found = 1; break; }
+		for (int i = k; i < n - 1; i++) memcpy(h[i], h[i + 1], 48);
+		n--;
+	}
 	float w = gfx_hints_width((const char (*)[48])h, n, aw - 36) + 36;
 	if (w > aw) w = aw;
 	float x = x0 + aw / 2 - w / 2;
 	gfx_float_shadow(x, y, w, ph, ph / 2);
-	gfx_rrect_v(x, y, w, ph, ph / 2, rgba(16, 22, 28, 228), rgba(8, 11, 15, 236));
-	gfx_outline(x, y, w, ph, ph / 2, 1, rgba(200, 210, 230, 60));
+	gfx_rrect_v(x, y, w, ph, ph / 2, rgba(38, 32, 28, 236), rgba(16, 13, 11, 242));
+	gfx_outline(x, y, w, ph, ph / 2, 1, rgba(107, 74, 20, 255));
 	gfx_hints_at((const char (*)[48])h, n, x + w / 2, y + ph / 2, w - 36);
 }
 static void draw_missing(void) {
@@ -95,6 +111,7 @@ static void draw_missing(void) {
 }
 
 int app_main(int argc, char **argv) {
+	now_ms();   /* starts the clock */
 	storage_init();
 	if (argc > 0 && argv && argv[0]) storage_set_program(argv[0]);
 	settings_load();
@@ -136,7 +153,7 @@ int app_main(int argc, char **argv) {
 		bool modal = settings_is_open() || osk_is_open();
 		hover_anim += (((ui_pointer_hover() && !modal) ? 1.0f : 0.0f) - hover_anim) * 0.25f;
 		if (ui_pointer_shown() || modal || data_missing) gfx_pointer(input_px(), input_py(), input_press(), hover_anim);
-		if (s.show_fps) gfx_fps_draw();
+		if (s.show_fps) { float a0 = 0, a1 = gfx_width() - gfx_safe_x(); ui_hint_area(&a0, &a1); gfx_fps_draw(a1); }
 		gfx_end();
 	}
 	gfx_sync();

@@ -23,8 +23,10 @@ static int btn(const char *s) {
 	return 0;
 }
 static int phase_of(const char *s) { static const char *n[] = {"lobby", "map", "draft", "deploy", "battle", "over"}; for (int i = 0; i < 6; i++) if (!strcmp(s, n[i])) return i; return -1; }
+extern int pcemu_fast;
 void pcemu_vsync(void) {
 	frame++;
+	pcemu_fast = until_phase >= 0;
 	if (held_n > 0) { pcemu_pad[0].held = held_btn; if (--held_n == 0) { held_btn = 0; } return; }
 	pcemu_pad[0].held = 0;
 	if (until_phase >= 0) {
@@ -42,6 +44,7 @@ void pcemu_vsync(void) {
 		if (!strcmp(cmd, "hold")) { held_btn = (u16)btn(a); held_n = atoi(b); return; }
 		if (!strcmp(cmd, "snap")) { char p[300]; snprintf(p, sizeof p, "pc/shots/%s.ppm", a); pcemu_save_ppm(p, settings_get().video.widescreen); { const HbState *v = game_view(); int nu = 0; if (v) for (int i = 0; i < v->nunits; i++) if (v->units[i].hp > 0 && v->units[i].k != HNONE) nu++; fprintf(stderr, "[test] %s saved (frame %ld) terrain+scenery tris %d, figures on board %d\n", a, frame, board_tris(), nu); } continue; }
 		if (!strcmp(cmd, "until")) { until_phase = phase_of(a); until_max = b[0] ? atoi(b) : 20000; return; }
+		if (!strcmp(cmd, "detail")) { extern void ui_debug_detail(int); ui_debug_detail(atoi(a)); wait_n = 3; return; }
 		if (!strcmp(cmd, "quit")) exit(0);
 	}
 	exit(0);

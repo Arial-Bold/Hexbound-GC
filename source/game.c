@@ -43,7 +43,7 @@ static void changed(HbState *s) { (void)s; rev_serial++; if (hb.local) save_at =
 void game_view_dirty(void) { rev_serial++; }
 static void on_commit(HbState *s) { changed(s); if (!hb.local) onl_on_commit(s); }
 void game_toast_set(const char *m) { snprintf(toast_msg, sizeof toast_msg, "%s", m); toast_at = now_ms(); }
-const char *game_toast(float now) { return toast_msg[0] && now - toast_at < 2800 ? toast_msg : NULL; }
+const char *game_toast(float now) { (void)now; return toast_msg[0] && now_ms() - toast_at < 2800 ? toast_msg : NULL; }   /* (its own clock: the caller's counts from the start) */
 static void save_path(char *p, size_t n) { storage_path(p, n, "offline_game.json"); }
 static void save_now(void) {
 	if (!have_game || !hb.local || !storage_ok()) return;

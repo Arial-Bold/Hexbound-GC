@@ -45,9 +45,11 @@ static void layout(void) {
 /* one type scale: caption 12, body 13, title 15, display 20; spacing on a 4-unit scale */
 enum { T_CAP = 12, T_BODY = 13, T_TITLE = 15, T_DISP = 20 };
 enum { SP1 = 4, SP2 = 8, SP3 = 12, SP4 = 16 };
-static const Color COL_TEXT = {238, 241, 246, 255}, COL_SOFT = {201, 210, 238, 255}, COL_DIM = {150, 160, 172, 255}, COL_TITLE = {140, 166, 255, 255};
-static const Color COL_GOLD = {232, 207, 74, 255}, COL_GOLDHI = {255, 244, 150, 255}, COL_GOLDINK = {26, 22, 8, 255}, COL_RULE = {200, 210, 230, 71};
-static const Color COL_EDGE = {215, 225, 240, 153}, COL_DARK = {11, 15, 18, 224}, COL_DANGER = {255, 92, 124, 255}, COL_OK = {95, 227, 154, 255};
+/* the tabletop-box palette: parchment text on black stone, gold for headings and the main
+ * action, ember red for banners */
+static const Color COL_TEXT = {244, 234, 216, 255}, COL_SOFT = {217, 205, 183, 255}, COL_DIM = {150, 140, 125, 255}, COL_TITLE = {242, 193, 78, 255};
+static const Color COL_GOLD = {231, 176, 74, 255}, COL_GOLDHI = {255, 224, 138, 255}, COL_GOLDINK = {42, 18, 0, 255}, COL_RULE = {184, 129, 42, 150};
+static const Color COL_EDGE = {184, 129, 42, 200}, COL_DARK = {16, 13, 11, 235}, COL_DANGER = {255, 92, 124, 255}, COL_OK = {95, 227, 154, 255};
 static Color hexc(const char *h, u8 a) { unsigned v = (unsigned)strtoul(h + 1, NULL, 16); return rgba((v >> 16) & 255, (v >> 8) & 255, v & 255, a); }
 static Color seatc(int i) { return hexc(hb_seat_color[(i < 0 ? 0 : i) % 6], 255); }
 
@@ -91,8 +93,14 @@ static void box(float x, float y, float w, float h, Color fill, Color stroke, fl
 	if (fill.a) gfx_rrect_v(x, y, w, h, r, fill, fill);
 	if (stroke.a) gfx_outline(x, y, w, h, r, lw, stroke);
 }
-static void gold_fill(float x, float y, float w, float h) { gfx_rrect_v(x, y, w, h, 2, COL_GOLDHI, COL_GOLD); gfx_outline(x, y, w, h, 2, 1, rgba(106, 90, 16, 230)); }
-static void chip(float x, float y, float w, float h) { box(x, y, w, h, rgba(14, 22, 26, 219), rgba(200, 208, 220, 115), h / 2, 1); }
+static void gold_fill(float x, float y, float w, float h) { gfx_rrect_v(x, y, w, h, 3, COL_GOLDHI, rgba(231, 168, 35, 255)); gfx_outline(x, y, w, h, 3, 1, rgba(106, 70, 16, 230)); }
+static void chip(float x, float y, float w, float h) { box(x, y, w, h, rgba(16, 13, 11, 228), rgba(122, 90, 36, 255), 4, 1); }
+/* text in the display face (tall condensed capitals), centred on a baseline like txt() */
+static void ttl(const char *s, float x, float base, float size, Color c, int align, float maxw) {
+	char u[200]; size_t n = 0; for (const char *p = plain(s); *p && n < sizeof u - 1; p++) u[n++] = (char)((*p >= 'a' && *p <= 'z') ? *p - 32 : *p); u[n] = 0;
+	gfx_title(x, base - size * .36f, u, size, c, align, maxw);
+}
+static float ttw(const char *s, float size) { char u[200]; size_t n = 0; for (const char *p = plain(s); *p && n < sizeof u - 1; p++) u[n++] = (char)((*p >= 'a' && *p <= 'z') ? *p - 32 : *p); u[n] = 0; return gfx_title_width(u, size); }
 /* the character's portrait (rendered from its miniature, as the PC game ships them) on a
  * plate in its colour; a letter when there's no picture */
 static void portrait(float x, float y, float r, int card, int owner) {
@@ -171,8 +179,8 @@ static bool D(void) { return pass == P_DRAW; }
 static void pHead(const char *s) {
 	PY += SP3;
 	if (D() && vis(PY, 20)) {
-		txt(s, X0() + OFF(), sy(PY + 12), T_CAP, COL_TITLE, 0, IW());
-		gfx_rect(X0() + OFF(), sy(PY + 18), IW(), 1, COL_RULE);
+		ttl(s, X0() + OFF(), sy(PY + 14), 20, COL_TITLE, 0, IW());
+		gfx_rect_h(X0() + OFF(), sy(PY + 19), IW(), 1, COL_RULE, rgba(184, 129, 42, 0));
 	}
 	PY += 24;
 }
@@ -187,10 +195,15 @@ static void pBanner(const char *s, Color c) {
 	if (D() && vis(PY, h)) {
 		float x = X0() + OFF(), y = sy(PY);
 		gfx_desc_bar(x, y, IW(), h);
-		gfx_circle(x + 13, y + h / 2, 5, c);
-		for (int i = 0; i < n; i++) txt(lines[i], x + 25, y + 20 + i * 18, 13, rgba(236, 235, 255, 255), 0, 0);
+		gfx_circle(x + 14, y + h / 2, 6, rgba(42, 18, 0, 255)); gfx_circle(x + 14, y + h / 2, 5, c);
+		for (int i = 0; i < n; i++) txt(lines[i], x + 26, y + 20 + i * 18, 13, rgba(255, 244, 220, 255), 0, 0);
 	}
 	PY += h + SP2;
+}
+static void stat_tiles(float x, float y, float w, float h, int card);
+static void pStats(int card) {
+	if (D() && vis(PY, 40)) stat_tiles(X0() + OFF(), sy(PY), IW(), 40, card);
+	PY += 40 + SP2;
 }
 typedef struct { bool primary, disabled, on, pref; float x, w, h; int row; } BOpt;
 static bool pButtonO(const char *key, const char *label, BOpt o) {
@@ -199,11 +212,12 @@ static bool pButtonO(const char *key, const char *label, BOpt o) {
 	if (o.w) { it->x = o.x; it->w = o.w; }
 	it->row = o.row; it->pref = o.pref || (o.primary && !o.disabled);
 	if (D() && vis(it->y, h)) {
-		bool f = focusOn(key); float x = it->x + OFF(), y = sy(it->y);
-		if (o.primary && !o.disabled) gold_fill(x, y, it->w, h); else gfx_frost(x, y, it->w, h);
-		if (o.on && !f) box(x + .5f, y + .5f, it->w - 1, h - 1, rgba(0, 0, 0, 0), COL_GOLD, 2, 2);
-		if (f) gfx_gold_ring(x, y, it->w, h);
-		txt(label, x + it->w / 2, y + h / 2 + 5, 13, o.disabled ? COL_DIM : o.primary ? COL_GOLDINK : COL_TEXT, 1, it->w - 14);
+		bool f = focusOn(key); float x = it->x + OFF(), y = sy(it->y), cut = fminf(12, h * .4f);
+		/* bars with angled ends, as on the box: gold for the main action, stone for the rest */
+		if (o.primary && !o.disabled) { gfx_hexbar(x, y, it->w, h, cut, COL_GOLDHI, rgba(231, 168, 35, 255)); gfx_hexbar_line(x, y, it->w, h, cut, 1, rgba(106, 70, 16, 255)); }
+		else { gfx_hexbar(x, y, it->w, h, cut, rgba(58, 51, 48, 250), rgba(29, 25, 22, 252)); gfx_hexbar_line(x, y, it->w, h, cut, 2, o.on ? COL_GOLD : rgba(122, 90, 36, 255)); }
+		if (f) gfx_hexbar_line(x - 3, y - 3, it->w + 6, h + 6, cut + 1.5f, 2, COL_GOLDHI);
+		ttl(label, x + it->w / 2, y + h / 2 + 7, h >= 30 ? 20 : 18, o.disabled ? COL_DIM : o.primary ? COL_GOLDINK : COL_TEXT, 1, it->w - 2 * cut - 8);
 	}
 	if (!o.row) PY += h + SP2;
 	return !o.disabled && fired(key, NULL);
@@ -623,6 +637,7 @@ static void screenGame(void) {
 			if (classic(S) && t->card >= 0) snprintf(b, sizeof b, "Round %d - Order %d - %s - %s", t->round, t->marker, me ? (game_local() ? seatName(S, t->seat) : "Your turn") : seatName(S, t->seat), hb_cards[t->card].n);
 			else snprintf(b, sizeof b, "Round %d - %s", t->round, me ? "Your turn" : seatName(S, t->seat));
 			pBanner(b, seatc(t->seat));
+			if (t->card >= 0) pStats(t->card);
 			if (me) {
 				pText(t->attacking ? "Attacking: pick a figure, then a red-ringed target." : "Move figures (blue hexes), then attack. Attacking ends movement.", 12, COL_SOFT);
 				int16_t cards[64]; int nc = 0;
@@ -798,25 +813,85 @@ static void draw_menu(void) {
 	gfx_rect(0, 0, L.SW, L.SH, rgba(0, 0, 0, 140));
 	float x, y, w, h; int n; menu_geom(&x, &y, &w, &h, &n);
 	gfx_panel(x, y, w, h);
-	gfx_text(x + 14, y + 18, "Menu", 14, COL_TITLE, 0, 0); gfx_rect(x + 14, y + 32, w - 28, 1, COL_RULE);
+	ttl("Menu", x + 14, y + 22, 20, COL_TITLE, 0, 0); gfx_rect_h(x + 14, y + 30, w - 28, 1, COL_RULE, rgba(184, 129, 42, 0));
 	const char *o[8]; menu_items(o);
-	for (int i = 0; i < n; i++) { float ry = y + 44 + i * 34; gfx_frost(x + 14, ry, w - 28, 26); if (i == vs.menuIdx) gfx_gold_ring(x + 14, ry, w - 28, 26); txt(o[i], x + 26, ry + 18, 13, COL_TEXT, 0, 0); }
+	for (int i = 0; i < n; i++) {
+		float ry = y + 44 + i * 34, bx = x + 14, bw = w - 28;
+		gfx_hexbar(bx, ry, bw, 26, 10, rgba(58, 51, 48, 250), rgba(29, 25, 22, 252)); gfx_hexbar_line(bx, ry, bw, 26, 10, 2, rgba(122, 90, 36, 255));
+		if (i == vs.menuIdx) gfx_hexbar_line(bx - 3, ry - 3, bw + 6, 32, 11.5f, 2, COL_GOLDHI);
+		ttl(o[i], bx + bw / 2, ry + 20, 18, COL_TEXT, 1, bw - 28);
+	}
 }
+/* the four stats as coloured tiles, as on the box cards: Move green, Range grey, Attack red,
+ * Defense blue; the number big in the display face over a small label */
+static void stat_tiles(float x, float y, float w, float h, int card) {
+	const HbCard *c = &hb_cards[card];
+	static const char *lab[4] = {"MOVE", "RANGE", "ATTACK", "DEFENSE"};
+	static const u8 col[4][3] = {{31, 107, 58}, {75, 79, 87}, {142, 27, 27}, {29, 79, 145}};
+	int v[4] = {c->mv, c->rg, c->at, c->df};
+	float g = 4, tw = floorf((w - 3 * g) / 4);
+	for (int i = 0; i < 4; i++) {
+		float tx = x + i * (tw + g);
+		Color k = rgba(col[i][0], col[i][1], col[i][2], 255), d = rgba(col[i][0] * 6 / 10, col[i][1] * 6 / 10, col[i][2] * 6 / 10, 255);
+		gfx_rrect_v(tx, y, tw, h, 3, k, d); gfx_outline(tx, y, tw, h, 3, 1, rgba(0, 0, 0, 140));
+		char n[8]; snprintf(n, sizeof n, "%d", v[i]);
+		gfx_title(tx + tw / 2, y + h * .40f, n, h * .62f, rgba(255, 248, 230, 255), 1, 0);
+		gfx_text(tx + tw / 2, y + h - 8, lab[i], 9, rgba(255, 240, 215, 220), 1, tw - 4);
+	}
+}
+
+/* the card, as on the box: gold rim, red name banner, the portrait and points medal, the four
+ * stats as bars, then the abilities on parchment */
+void ui_debug_detail(int card) { vs.detail = card; }   /* the PC test host's card check */
 static void draw_detail(int cid) {
 	const HbCard *c = &hb_cards[cid];
-	float right = L.dock || vs.drawer > .5f ? L.BW : L.SW - L.SX - GAP, x = L.LX, w = fminf(right - x, 520), y = L.CT + 34;
+	float right = L.dock || vs.drawer > .5f ? L.BW : L.SW - L.SX - GAP, x = roundf(L.LX), w = roundf(fminf(right - x, 520)), y = roundf(L.CT + 46);
 	char lines[40][160]; int nl = 0;
-	for (int i = 0; i < c->nab && nl < 36; i++) { char a[400]; snprintf(a, sizeof a, "%s: %s", hb_abil[c->ab[i]].name, hb_abil[c->ab[i]].desc); nl += wrap(a, w - 30, 12, lines + nl, 40 - nl); }
-	float h = fminf(L.CH - y, 102 + nl * 17);
-	gfx_panel(x, y, w, h);
-	portrait(x + 36, y + 36, 24, cid, -1);
-	txt(c->n, x + 70, y + 29, 17, COL_TEXT, 0, w - 160);
-	char sub[160]; snprintf(sub, sizeof sub, "%s - %s%s", c->t, c->kind == 0 ? "Hero" : c->kind == 1 ? "Squad" : "Base", c->f > 1 ? "" : ""); if (c->f > 1) { size_t l = strlen(sub); snprintf(sub + l, sizeof sub - l, " of %d", c->f); }
-	txt(sub, x + 70, y + 47, T_CAP, COL_SOFT, 0, w - 90);
-	char p[16]; snprintf(p, sizeof p, "%d pts", c->p); txt(p, x + w - 14, y + 29, 16, COL_GOLD, 2, 0);
-	gfx_rect(x + 14, y + 66, w - 28, 1, COL_RULE);
-	char st[96]; txt(statLine(cid, st, sizeof st), x + 16, y + 85, T_BODY, COL_TEXT, 0, w - 30);
-	for (int i = 0; i < nl; i++) { float ly = y + 106 + i * 17; if (ly < y + h - 6) txt(lines[i], x + 16, ly, T_CAP, COL_SOFT, 0, 0); }
+	for (int i = 0; i < c->nab && nl < 36; i++) { char a[400]; snprintf(a, sizeof a, "%s: %s", hb_abil[c->ab[i]].name, hb_abil[c->ab[i]].desc); nl += wrap(a, w - 40, 12, lines + nl, 40 - nl); }
+	float h = roundf(fminf(L.CH - y, 168 + nl * 16));
+	gfx_float_shadow(x, y, w, h, 4);
+	gfx_hexbar(x, y, w, h, 10, rgba(247, 215, 122, 255), rgba(138, 90, 24, 255));        /* gold rim */
+	gfx_hexbar(x + 3, y + 3, w - 6, h - 6, 9, rgba(38, 32, 28, 255), rgba(16, 13, 11, 255));
+	/* name banner */
+	float by = y + 10, bh = 34;
+	gfx_rect_v(x + 3, by, w - 6, bh, rgba(196, 40, 26, 255), rgba(110, 14, 12, 255));
+	gfx_rect(x + 3, by, w - 6, 1, rgba(255, 160, 110, 200)); gfx_rect(x + 3, by + bh - 1, w - 6, 1, rgba(42, 18, 0, 255));
+	ttl(c->n, x + 76, by + 26, 26, rgba(255, 244, 220, 255), 0, w - 160);
+	/* portrait in a gold ring, overlapping the banner */
+	gfx_circle(x + 40, by + 26, 31, rgba(42, 18, 0, 255)); gfx_circle(x + 40, by + 26, 29, rgba(231, 176, 74, 255));
+	portrait(x + 40, by + 26, 26, cid, -1);
+	/* points medal */
+	float mx = x + w - 36, my = by + bh / 2;
+	gfx_circle(mx, my, 22, rgba(42, 18, 0, 255)); gfx_circle(mx, my, 20, rgba(247, 215, 122, 255)); gfx_circle(mx, my, 16, rgba(196, 140, 40, 255));
+	char p[8]; snprintf(p, sizeof p, "%d", c->p); gfx_title(mx, my - 3, p, 20, rgba(42, 18, 0, 255), 1, 0);
+	gfx_text(mx, my + 11, "PTS", 8, rgba(42, 18, 0, 255), 1, 0);
+	/* kind and life */
+	char sub[160]; snprintf(sub, sizeof sub, "%s - %s", c->t, c->kind == 0 ? "Hero" : c->kind == 1 ? "Squad" : "Base"); if (c->f > 1) { size_t l = strlen(sub); snprintf(sub + l, sizeof sub - l, " of %d", c->f); }
+	txt(sub, x + 76, by + bh + 16, T_CAP, COL_SOFT, 0, w - 200);
+	char life[24]; snprintf(life, sizeof life, "LIFE %d", c->hp);
+	float lw = ttw(life, 18) + 22, lx = x + w - 14 - lw;
+	gfx_rrect_v(lx, by + bh + 4, lw, 20, 10, rgba(196, 40, 26, 255), rgba(110, 14, 12, 255));
+	ttl(life, lx + lw / 2, by + bh + 21, 18, rgba(255, 244, 220, 255), 1, 0);
+	/* stats */
+	stat_tiles(x + 12, y + 74, w - 24, 46, cid);
+	/* abilities on parchment */
+	float ay = y + 128, ah = h - 128 - 10;
+	if (ah > 12) {
+		gfx_rrect_v(x + 12, ay, w - 24, ah, 3, rgba(239, 230, 210, 255), rgba(217, 205, 178, 255));
+		gfx_outline(x + 12, ay, w - 24, ah, 3, 1, rgba(122, 90, 36, 255));
+		gfx_scissor(x + 12, ay, w - 24, ah);
+		for (int i = 0; i < nl; i++) {
+			float ly = ay + 18 + i * 16; if (ly > ay + ah - 2) break;
+			char *colon = strchr(lines[i], ':');
+			bool head = colon && i == 0; for (int k = 0; k < c->nab && !head; k++) if (!strncmp(lines[i], hb_abil[c->ab[k]].name, strlen(hb_abil[c->ab[k]].name)) && lines[i][strlen(hb_abil[c->ab[k]].name)] == ':') head = true;
+			if (head) {
+				*colon = 0; float nw = tw(lines[i], 12);
+				txt(lines[i], x + 22, ly, 12, rgba(142, 27, 27, 255), 0, 0); txt(":", x + 22 + nw, ly, 12, rgba(142, 27, 27, 255), 0, 0);
+				txt(colon + 1, x + 22 + nw + tw(":", 12), ly, 12, rgba(42, 30, 18, 255), 0, 0); *colon = ':';
+			} else txt(lines[i], x + 22, ly, 12, rgba(42, 30, 18, 255), 0, 0);
+		}
+		gfx_scissor_off();
+	}
 }
 
 /* ------------------------------------------------------------ the HUD over the board */
@@ -838,23 +913,47 @@ static const char *phase_name(int p) { static const char *n[] = {"Lobby", "Build
 static void draw_hud(void) {
 	float right = boardRight();
 	if (!S) {
-		float w = L.BW - L.LX, c = L.LX + w / 2, top = L.CT + (L.CH - L.CT) * .28f;
-		float s = fminf(70, w * .16f), ts = fminf(40, (w - 40) / 8.6f);
-		draw_logo(c, top, s);
-		float a = tw("Hexbound", ts), b = tw(" Legends", ts), x0 = c - (a + b) / 2;
-		txt("Hexbound", x0, top + s * 1.95f + 22, ts, COL_TEXT, 0, 0); txt(" Legends", x0 + a, top + s * 1.95f + 22, ts, hexc("#d4a74a", 255), 0, 0);
-		txt("HEX SKIRMISH FOR GAMECUBE", c, top + s * 1.95f + 48, 12, COL_SOFT, 1, 0);
+		/* the wordmark: HEXBOUND in gold on a gold-rimmed hexagon plate, a red LEGENDS ribbon */
+		float w = L.BW - L.LX, c = roundf(L.LX + w / 2), k = fminf(1, (w - 24) / 420.f), pw = roundf(420 * k), ph = roundf(100 * k), top = roundf(L.CT + (L.SH * .56f - L.CT) * .5f - ph * .62f);
+		float px = c - pw / 2;
+		gfx_hexbar(px, top, pw, ph, ph * .36f, rgba(247, 215, 122, 255), rgba(107, 70, 18, 255));
+		gfx_hexbar(px + 6, top + 6, pw - 12, ph - 12, ph * .33f, rgba(58, 18, 8, 255), rgba(18, 5, 4, 255));
+		gfx_wordmark(c + 2, top + ph / 2 + 3, k, rgba(0, 0, 0, 170));
+		gfx_wordmark(c, top + ph / 2 + 1, k, rgba(242, 193, 78, 255));
+		float rw = ttw("L E G E N D S", 22) + 40, ry = top + ph - 10;
+		gfx_rrect_v(c - rw / 2, ry, rw, 30, 3, rgba(231, 176, 74, 255), rgba(138, 90, 24, 255));
+		gfx_rrect_v(c - rw / 2 + 2, ry + 2, rw - 4, 26, 2, rgba(181, 29, 22, 255), rgba(109, 13, 11, 255));
+		gfx_title(c, ry + 15, "L E G E N D S", 22, rgba(255, 233, 184, 255), 1, 0);
+		gfx_text(c, ry + 44, "HEX SKIRMISH FOR GAMECUBE", 12, rgba(255, 217, 160, 255), 1, 0);
 		return;
 	}
 	bool closed = !L.dock && !vs.drawerOpen;
 	char left[200];
 	if (closed && banner_set) snprintf(left, sizeof left, "%s", banner_text);
 	else { snprintf(left, sizeof left, "%s - %s", game_local() ? "Offline" : S->code, phase_name(S->phase)); if (S->phase == PH_BATTLE && S->turn.present) { size_t l = strlen(left); snprintf(left + l, sizeof left - l, " - Round %d", S->turn.round); } }
-	float lw = fminf(tw(left, 12) + (closed && banner_set ? 44 : 26), right - L.LX - 8);
-	chip(L.LX, L.CT, lw, 24);
-	float x = L.LX + 11;
-	if (closed && banner_set) { gfx_circle(x + 4, L.CT + 12, 5, banner_col); x += 14; }
-	txt(left, x, L.CT + 16, 12, COL_TEXT, 0, lw - (x - L.LX) - 10);
+	/* a red ribbon with a gold edge, the round on a gold hexagon at its head */
+	{
+		bool rnd = S->phase == PH_BATTLE && S->turn.present && !(closed && banner_set);
+		char rtxt[200]; snprintf(rtxt, sizeof rtxt, "%s", left);
+		if (rnd) { char *r = strstr(rtxt, " - Round "); if (r) *r = 0; }
+		float hx = L.LX, hw = rnd ? 56 : 0, hy = L.CT, rh = 28;
+		float lw = fminf(ttw(rtxt, 20) + 34 + (closed && banner_set ? 14 : 0), right - L.LX - hw - 8);
+		float rx = hx + (rnd ? hw - 12 : 0);
+		gfx_float_shadow(rx, hy + 2, lw + 12, rh, 2);
+		gfx_hexbar(rx, hy + 2, lw + 12, rh, 10, rgba(231, 176, 74, 255), rgba(138, 90, 24, 255));
+		gfx_hexbar(rx + 2, hy + 4, lw + 8, rh - 4, 9, rgba(196, 40, 26, 255), rgba(110, 14, 12, 255));
+		float x = rx + (rnd ? 20 : 14);
+		if (closed && banner_set) { gfx_circle(x + 4, hy + 16, 5, banner_col); x += 14; }
+		ttl(rtxt, x, hy + 23, 20, rgba(255, 244, 220, 255), 0, lw - (x - rx) - 6);
+		if (rnd) {
+			/* the hexagon: ROUND over the number */
+			float cx = hx + 26, cy = hy + 16, r = 26;
+			gfx_hexbar(cx - r, cy - r * .87f, 2 * r, 2 * r * .87f, r / 2, rgba(255, 224, 138, 255), rgba(184, 129, 42, 255));
+			gfx_hexbar_line(cx - r, cy - r * .87f, 2 * r, 2 * r * .87f, r / 2, 1, rgba(106, 70, 16, 255));
+			gfx_text(cx, cy - 11, "ROUND", 8, rgba(42, 18, 0, 255), 1, 0);
+			char n[8]; snprintf(n, sizeof n, "%d", S->turn.round); gfx_title(cx, cy + 4, n, 26, rgba(42, 18, 0, 255), 1, 0);
+		}
+	}
 	/* the hex under the cursor */
 	bool show = vs.pointer ? vs.pointerOnBoard : vs.focus == F_BOARD;
 	const char *col = show && vs.cur != HNONE ? ht_get(&S->map, vs.cur) : NULL;
@@ -866,7 +965,7 @@ static void draw_hud(void) {
 		int u = unitAt(S, vs.cur);
 		if (u >= 0) snprintf(l0, sizeof l0, "%s (%s)  HP %d/%d", hb_cards[S->units[u].card].n, seatName(S, S->units[u].o), (int)S->units[u].hp, hb_cards[S->units[u].card].hp);
 		float w = fminf(fmaxf(tw(l1, 12), u >= 0 ? tw(l0, 12) : 0) + 22, right - L.LX - 8), h = 10 + (u >= 0 ? 2 : 1) * 17, by = L.CH - h;
-		box(L.LX, by, w, h, rgba(14, 22, 26, 224), rgba(200, 208, 220, 115), 6, 1);
+		box(L.LX, by, w, h, rgba(16, 13, 11, 232), rgba(122, 90, 36, 255), 4, 1);
 		int li = 0;
 		if (u >= 0) txt(l0, L.LX + 10, by + 21 + 17 * li++, 12, seatc(S->units[u].o), 0, w - 20);
 		txt(l1, L.LX + 10, by + 21 + 17 * li, 12, COL_TEXT, 0, w - 20);
@@ -880,9 +979,10 @@ static void draw_hud(void) {
 	int th = game_thinking();
 	if ((th >= 0 || game_paused()) && game_local()) {
 		char m[160]; if (game_paused()) snprintf(m, sizeof m, "Bots paused"); else snprintf(m, sizeof m, "%s is thinking...", seatName(S, th));
-		float w = tw(m, 13) + 30, x2 = (L.LX + right - w) / 2, y2 = L.CT + 34;
-		gfx_rrect_v(x2, y2, w, 26, 13, COL_GOLDHI, COL_GOLD); gfx_outline(x2, y2, w, 26, 13, 1, rgba(106, 90, 16, 230));
-		txt(m, x2 + w / 2, y2 + 17, 13, COL_GOLDINK, 1, 0);
+		float w = ttw(m, 20) + 40, x2 = roundf((L.LX + right - w) / 2), y2 = L.CT + 40;
+		gfx_float_shadow(x2, y2, w, 28, 4);
+		gfx_hexbar(x2, y2, w, 28, 10, COL_GOLDHI, rgba(231, 168, 35, 255)); gfx_hexbar_line(x2, y2, w, 28, 10, 1, rgba(106, 70, 16, 255));
+		ttl(m, x2 + w / 2, y2 + 21, 20, COL_GOLDINK, 1, 0);
 	}
 }
 static void draw_toast(void) {
@@ -925,13 +1025,6 @@ static void panelSide(int d) {
 		int k = -1, row[16], nr = 0; for (int i = 0; i < nitems && nr < 16; i++) if (items[i].row == it->row && !items[i].disabled) { if (&items[i] == it) k = nr; row[nr++] = i; }
 		if (k >= 0 && k + d >= 0 && k + d < nr) snprintf(vs.focusKey, sizeof vs.focusKey, "%s", items[row[k + d]].key);
 	}
-}
-static bool rep(int slot, bool held) {
-	if (!held) { vs.rep[slot] = 0; return false; }
-	/* the first step at once, then after a pause, then about 6 a second */
-	if (!vs.rep[slot]) { vs.rep[slot] = NOW + 430; return true; }
-	if (NOW >= vs.rep[slot]) { vs.rep[slot] = NOW + 160; return true; }
-	return false;
 }
 static void pointer_hover(void) {
 	float x = vs.px, y = vs.py; bool hover = false;
@@ -1006,8 +1099,8 @@ static void handle_input(void) {
 	if (vs.pointer) pointer_hover();
 	if (vs.menuOpen) {
 		const char *o[8]; int n = menu_items(o);
-		if (rep(0, b & PAD_BUTTON_UP)) vs.menuIdx = (vs.menuIdx + n - 1) % n;
-		if (rep(1, b & PAD_BUTTON_DOWN)) vs.menuIdx = (vs.menuIdx + 1) % n;
+		if (input_repeat(PAD_BUTTON_UP)) vs.menuIdx = (vs.menuIdx + n - 1) % n;
+		if (input_repeat(PAD_BUTTON_DOWN)) vs.menuIdx = (vs.menuIdx + 1) % n;
 		if (pressed & PAD_BUTTON_A) {
 			if (vs.pointer) { float mx, my, mw, mh; int nn; menu_geom(&mx, &my, &mw, &mh, &nn); bool inside = vs.px >= mx && vs.px <= mx + mw && vs.py >= my && vs.py <= my + mh; bool on = false; for (int i = 0; i < nn; i++) { float ry = my + 44 + i * 34; if (vs.px >= mx + 14 && vs.px <= mx + mw - 14 && vs.py >= ry && vs.py <= ry + 26) on = true; } if (on) menu_choose(vs.menuIdx); else if (!inside) vs.menuOpen = false; }
 			else menu_choose(vs.menuIdx);
@@ -1048,7 +1141,7 @@ static void handle_input(void) {
 		if (vs.py >= L.SH - 2 && in.ly < -20) py = in.ly * k;
 		cam->panx += px; cam->pany += py;
 	}
-	bool up = rep(4, b & PAD_BUTTON_UP), down = rep(5, b & PAD_BUTTON_DOWN), left = rep(6, b & PAD_BUTTON_LEFT), right = rep(7, b & PAD_BUTTON_RIGHT);
+	bool up = input_repeat(PAD_BUTTON_UP), down = input_repeat(PAD_BUTTON_DOWN), left = input_repeat(PAD_BUTTON_LEFT), right = input_repeat(PAD_BUTTON_RIGHT);
 	/* A with the pointer: a tap, or (held and moved) a drag */
 	if (vs.pointer) {
 		float x = vs.px, y = vs.py;
@@ -1241,23 +1334,35 @@ void ui_draw(float now) {
 		dice3d_draw(0, 0, br + GAP, L.SH, now);
 		board_overlay_2d(now);
 	} else if (!S || vs.screen != SCR_GAME) {
-		/* the title, beside the panel: the backdrop dimmed a little */
-		gfx_rect(0, 0, L.SW, L.SH, rgba(6, 6, 8, 120));
+		/* the title screens: the box's red honeycomb band with an ember glow, a gold swoosh,
+		 * black stone below */
+		float bh = L.SH * .56f;
+		gfx_rect(0, 0, L.SW, L.SH, rgba(13, 11, 10, 255));
+		gfx_rect_v(0, 0, L.SW, bh * .55f, rgba(40, 10, 8, 255), rgba(150, 30, 20, 255));
+		gfx_rect_v(0, bh * .55f, L.SW, bh * .45f, rgba(150, 30, 20, 255), rgba(70, 12, 10, 255));
+		gfx_circle(L.BW * .5f + L.LX * .5f, bh * .62f, bh * .55f, rgba(255, 110, 30, 46));
+		gfx_circle(L.BW * .5f + L.LX * .5f, bh * .62f, bh * .32f, rgba(255, 140, 40, 40));
+		gfx_honeycomb(0, 0, L.SW, bh, 24, rgba(42, 6, 5, 170));
+		/* the swoosh: a gold line across, a little higher on the right */
+		for (int i = 0; i < 48; i++) {
+			float x0 = L.SW * i / 48.f, x1 = L.SW * (i + 1) / 48.f;
+			float y0 = bh - 10 * sinf(3.14159f * i / 48.f) - 14 * i / 48.f, y1 = bh - 10 * sinf(3.14159f * (i + 1) / 48.f) - 14 * (i + 1) / 48.f;
+			gfx_tri(x0, y0, x1, y1, x1, L.SH, rgba(13, 11, 10, 255)); gfx_tri(x0, y0, x1, L.SH, x0, L.SH, rgba(13, 11, 10, 255));
+			gfx_line(x0, y0, x1, y1, 3, rgba(231, 176, 74, 255));
+			gfx_line(x0, y0 + 5, x1, y1 + 5, 2, rgba(107, 74, 20, 255));
+		}
 	}
 	draw_hud();
 	/* the panel: a floating card */
 	float px = panelX(), py = L.PY, pw = L.PW, ph = L.PH;
 	if (L.dock || vs.drawer > .01f) {
-		gfx_float_shadow(px, py, pw, ph, 10);
-		gfx_rrect_v(px, py, pw, ph, 10, rgba(26, 46, 50, 242), rgba(14, 22, 26, 246));
-		gfx_rrect_v(px + 1, py + 1, pw - 2, ph * .35f, 9, rgba(40, 72, 74, 80), rgba(40, 72, 74, 0));
-		gfx_outline(px, py, pw, ph, 10, 1, rgba(200, 208, 220, 110));
-		gfx_scissor(px, py + 2, pw, ph - 4);
+		gfx_panel(px, py, pw, ph);   /* black stone with a gold rim */
+		gfx_scissor(px + 2, py + 6, pw - 4, ph - 12);   /* inside the rim: nothing touches the border */
 		build_panel(P_DRAW);
 		/* content hidden above or below fades out instead of stopping on a hard line */
-		if (vs.scroll > 1) gfx_rect_v(px + 2, py + 2, pw - 12, 18, rgba(24, 42, 46, 250), rgba(24, 42, 46, 0));
-		if (vs.scroll < vs.contentH - L.VH - 1) gfx_rect_v(px + 2, py + ph - 20, pw - 12, 18, rgba(14, 22, 26, 0), rgba(14, 22, 26, 250));
-		if (vs.contentH > L.VH) { float h = fmaxf(24, ph * L.VH / vs.contentH), y = py + vs.scroll / (vs.contentH - L.VH) * (ph - h); gfx_rrect_v(px + pw - 7, y + 4, 4, h - 8, 2, rgba(201, 210, 238, 115), rgba(201, 210, 238, 115)); }
+		if (vs.scroll > 1) gfx_rect_v(px + 2, py + 6, pw - 12, 18, rgba(29, 25, 22, 250), rgba(29, 25, 22, 0));
+		if (vs.scroll < vs.contentH - L.VH - 1) gfx_rect_v(px + 2, py + ph - 24, pw - 12, 18, rgba(16, 13, 11, 0), rgba(16, 13, 11, 250));
+		if (vs.contentH > L.VH) { float h = fmaxf(24, ph * L.VH / vs.contentH), y = py + vs.scroll / (vs.contentH - L.VH) * (ph - h); gfx_rrect_v(px + pw - 8, y + 6, 4, h - 12, 2, rgba(184, 129, 42, 170), rgba(184, 129, 42, 170)); }
 		gfx_scissor_off();
 	}
 	if (vs.menuOpen) draw_menu();

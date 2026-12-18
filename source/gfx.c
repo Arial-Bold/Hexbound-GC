@@ -19,7 +19,8 @@ static VideoSettings vset;
 static volatile u32 frames;
 static void on_draw_done(void);
 static GXTexObj tex_buttons;
-static GXTexObj tex_font_small, tex_font_large;
+static GXTexObj tex_font_small, tex_font_large, tex_font_display, tex_wordmark;
+static bool use_display;   /* gfx_title: the display face */
 
 Color color_alpha(Color c, float k) { if (k < 0) k = 0; if (k > 1) k = 1; c.a = (u8)(c.a * k); return c; }
 static inline float clamp01(float t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
@@ -28,7 +29,7 @@ static Color mix(Color a, Color b, float t) {
 	return rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
 }
 const Color C_TEXT = { 238, 241, 246, 255 }, C_SOFT = { 201, 210, 238, 255 }, C_TITLE = { 115, 146, 255, 255 };
-const Color C_GOLD = { 232, 207, 74, 255 }, C_GOLD_HI = { 255, 244, 150, 255 }, C_DIM = { 124, 134, 146, 255 };
+const Color C_GOLD = { 231, 176, 74, 255 }, C_GOLD_HI = { 255, 224, 138, 255 }, C_DIM = { 150, 140, 125, 255 };
 
 /* ================================================================== video */
 
@@ -100,6 +101,8 @@ void gfx_init(const VideoSettings *v) {
 	GX_CopyDisp(xfb[0], GX_TRUE);
 	tex_init(&tex_font_small, font_small.tex, font_small.w, font_small.h, GX_TF_I8);
 	tex_init(&tex_font_large, font_large.tex, font_large.w, font_large.h, GX_TF_I8);
+	tex_init(&tex_font_display, font_display.tex, font_display.w, font_display.h, GX_TF_I8);
+	tex_init(&tex_wordmark, wordmark_tex, wordmark_w, wordmark_h, GX_TF_I8);
 	tex_init(&tex_buttons, btn_atlas, btn_atlas_w, btn_atlas_h, GX_TF_RGB5A3);
 }
 
@@ -174,16 +177,28 @@ void gfx_layer_matrix(float sx, float tx, float ty) {
 	m[0][0] = sx; m[1][1] = sx; m[0][3] = tx; m[1][3] = ty;
 	GX_LoadPosMtxImm(m, GX_PNMTX0);
 }
+/* Scissor boxes nest: a box set inside another is cut to it, and gfx_scissor_off goes back
+ * to the box around it. (A portrait's own clip inside the scrolling panel used to switch
+ * clipping off for everything drawn after it, so the panel's list spilled out.) */
+static int sc_n; static int sc_box[8][4];
+static void sc_apply(void) {
+	if (!sc_n) { GX_SetScissor(0, 0, rmode->fbWidth, rmode->efbHeight); return; }
+	int *b = sc_box[sc_n - 1];
+	if (b[2] <= b[0] || b[3] <= b[1]) GX_SetScissor(0, 0, 1, 1);
+	else GX_SetScissor(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+}
 void gfx_scissor(float x, float y, float w, float h) {
 	float sx = rmode->fbWidth / (vr - vl), sy = rmode->efbHeight / (vb - vt);
 	int x0 = (int)floorf((x - vl) * sx), y0 = (int)floorf((y - vt) * sy);
 	int x1 = (int)ceilf((x + w - vl) * sx), y1 = (int)ceilf((y + h - vt) * sy);
 	if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
 	if (x1 > rmode->fbWidth) x1 = rmode->fbWidth; if (y1 > rmode->efbHeight) y1 = rmode->efbHeight;
-	if (x1 <= x0 || y1 <= y0) { GX_SetScissor(0, 0, 1, 1); return; }
-	GX_SetScissor(x0, y0, x1 - x0, y1 - y0);
+	if (sc_n) { int *o = sc_box[sc_n - 1]; if (x0 < o[0]) x0 = o[0]; if (y0 < o[1]) y0 = o[1]; if (x1 > o[2]) x1 = o[2]; if (y1 > o[3]) y1 = o[3]; }
+	if (sc_n < 8) sc_n++;
+	int *b = sc_box[sc_n - 1]; b[0] = x0; b[1] = y0; b[2] = x1; b[3] = y1;
+	sc_apply();
 }
-void gfx_scissor_off(void) { GX_SetScissor(0, 0, rmode->fbWidth, rmode->efbHeight); }
+void gfx_scissor_off(void) { if (sc_n) sc_n--; sc_apply(); }
 
 void gfx_mode_color(void) {
 	if (cur_mode == M_COLOR) return;
@@ -218,6 +233,7 @@ static inline void vtx(float x, float y, Color c, float s, float t) {
 }
 
 void gfx_begin(void) {
+	sc_n = 0;   /* every frame starts unclipped */
 	view_bounds();
 	gfx_2d();
 }
@@ -297,9 +313,9 @@ void gfx_end(void) {
 	t_last = t1; t_work0 = gettime();
 }
 void gfx_stats(float *fps, float *cpu_ms, float *wait_ms) { if (fps) *fps = fps_avg; if (cpu_ms) *cpu_ms = cpu_avg; if (wait_ms) *wait_ms = gpu_wait_avg; }
-void gfx_fps_draw(void) {
+void gfx_fps_draw(float right) {
 	char b[48]; snprintf(b, sizeof b, "%.0f fps  cpu %.1f ms", fps_avg, cpu_avg);
-	float w = gfx_text_width(b, 12) + 16, x = gfx_safe_x() + 10, y = gfx_safe_y() + 44;   /* under the status pill, clear of the panel */
+	float w = gfx_text_width(b, 12) + 16, x = roundf(right - w - 8), y = gfx_safe_y() + 10;   /* top right of the board, clear of the ribbon, panel and card */
 	gfx_rrect_v(x, y, w, 22, 5, rgba(10, 14, 20, 200), rgba(10, 14, 20, 200));
 	Color c = fps_avg >= 57 ? rgba(150, 230, 160, 255) : fps_avg >= 40 ? rgba(240, 210, 120, 255) : rgba(245, 130, 120, 255);
 	gfx_text(x + 8, y + 4, b, 12, c, 0, 0);
@@ -422,6 +438,7 @@ void gfx_shadow(float x, float y, float w, float h, float r, float spread, Color
 /* =================================================================== text */
 
 static const UiFont *font_for(float size, GXTexObj **t) {
+	if (use_display) { *t = &tex_font_display; return &font_display; }
 	if (size <= 16) { *t = &tex_font_small; return &font_small; }
 	*t = &tex_font_large; return &font_large;
 }
@@ -454,6 +471,17 @@ static void glyphs(float px, float base, const char *buf, float size, Color col)
 	}
 }
 
+/* the display face (Teko): tall condensed capitals, as on the box and the cards */
+/* the HEXBOUND wordmark at its baked size, centred on (cx, cy), snapped to whole pixels */
+void gfx_wordmark(float cx, float cy, float scale, Color c) {
+	float w = roundf(wordmark_w * scale), h = roundf(wordmark_h * scale), x = roundf(cx - w / 2), y = roundf(cy - h / 2);
+	mode_tex(&tex_wordmark, true);
+	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+	vtx(x, y, c, 0, 0); vtx(x + w, y, c, 1, 0); vtx(x + w, y + h, c, 1, 1); vtx(x, y + h, c, 0, 1);
+	GX_End();
+}
+void gfx_title(float x, float y, const char *s, float size, Color c, int align, float max_w) { use_display = true; gfx_text(x, y, s, size, c, align, max_w); use_display = false; }
+float gfx_title_width(const char *s, float size) { use_display = true; float w = gfx_text_width(s, size); use_display = false; return w; }
 void gfx_text(float x, float y, const char *s, float size, Color c, int align, float max_w) {
 	if (!s || !*s) return;
 	char buf[200];
@@ -483,38 +511,83 @@ void gfx_text_base(float x, float base, const char *s, float size, Color c) {
 	glyphs(x, base, s, size, c);
 }
 
-/* ========================================================= the System look */
+/* ===================================================== the tabletop-box look
+ * From the boxed board game: black stone panels with a gold rim, ember-red banners,
+ * gold bars with angled ends for the main action, condensed capitals for headings. */
+static const Color STONE_TOP = { 29, 25, 22, 246 }, STONE_BOT = { 16, 13, 11, 250 };
+static const Color RIM_GOLD = { 184, 129, 42, 255 }, RIM_DARK = { 122, 90, 36, 255 };
+
+/* a bar with angled ends (a stretched hexagon), filled top to bottom */
+static void hexbar_pts(float x, float y, float w, float h, float cut, float *px, float *py) {
+	if (cut > w / 2) cut = w / 2;
+	px[0] = x + cut; py[0] = y; px[1] = x + w - cut; py[1] = y; px[2] = x + w; py[2] = y + h / 2;
+	px[3] = x + w - cut; py[3] = y + h; px[4] = x + cut; py[4] = y + h; px[5] = x; py[5] = y + h / 2;
+}
+void gfx_hexbar(float x, float y, float w, float h, float cut, Color top, Color bot) {
+	if (!(w > 0) || !(h > 0)) return;
+	float px[6], py[6]; hexbar_pts(x, y, w, h, cut, px, py);
+	Color mid = { (u8)((top.r + bot.r) / 2), (u8)((top.g + bot.g) / 2), (u8)((top.b + bot.b) / 2), (u8)((top.a + bot.a) / 2) };
+	Color c[6] = { top, top, mid, bot, bot, mid };
+	gfx_mode_color();
+	GX_Begin(GX_TRIANGLEFAN, GX_VTXFMT0, 6);
+	for (int i = 0; i < 6; i++) vtx(px[i], py[i], c[i], 0, 0);
+	GX_End();
+}
+/* its edge, t thick (never under a pixel), inside the shape */
+void gfx_hexbar_line(float x, float y, float w, float h, float cut, float t, Color c) {
+	float ux = gfx_pixel_w() * 1.02f; if (t < ux) t = ux;
+	float ox[6], oy[6], ix[6], iy[6]; hexbar_pts(x, y, w, h, cut, ox, oy);
+	/* the inner shape: the same angle, t in from every side */
+	float k = cut / (h / 2), dx = t * sqrtf(1 + k * k);
+	hexbar_pts(x + dx, y + t, w - 2 * dx, h - 2 * t, cut - (dx - t * k) , ix, iy);
+	gfx_mode_color();
+	GX_Begin(GX_TRIANGLESTRIP, GX_VTXFMT0, 14);
+	for (int i = 0; i <= 6; i++) { int j = i % 6; vtx(ox[j], oy[j], c, 0, 0); vtx(ix[j], iy[j], c, 0, 0); }
+	GX_End();
+}
 
 void gfx_panel(float x, float y, float w, float h) {
-	gfx_shadow(x, y + 6, w, h, 6, 8, rgba(0, 0, 0, 120));
-	gfx_outline(x - 3, y - 3, w + 6, h + 6, 6, 2, rgba(200, 208, 220, 140));
-	gfx_outline(x - 1, y - 1, w + 2, h + 2, 5, 1, rgba(10, 13, 16, 255));
-	gfx_rrect_v(x, y, w, h, 4, rgba(26, 46, 50, 240), rgba(14, 22, 26, 247));
-	float h1 = h * 0.35f;
-	gfx_rect_v(x, y + 3, w, h1, rgba(30, 54, 57, 0), rgba(40, 72, 74, 150));
-	gfx_rect_v(x, y + 3 + h1, w, h * 0.4f, rgba(40, 72, 74, 150), rgba(30, 54, 57, 0));
-	float e = fminf(14, fminf(w, h) * 0.3f);
-	gfx_rect_h(x, y + 3, e, h - 6, rgba(0, 0, 0, 70), rgba(0, 0, 0, 0));
-	gfx_rect_h(x + w - e, y + 3, e, h - 6, rgba(0, 0, 0, 0), rgba(0, 0, 0, 70));
-	gfx_rect(x + 4, y + 1, w - 8, 1, rgba(255, 255, 255, 46));
-	gfx_outline(x, y, w, h, 4, 1, rgba(255, 255, 255, 30));
+	gfx_shadow(x, y + 3, w, h, 8, 10, rgba(0, 0, 0, 130));
+	gfx_rrect_v(x, y, w, h, 7, RIM_GOLD, rgba(138, 90, 24, 255));
+	gfx_rrect_v(x + 2, y + 2, w - 4, h - 4, 6, STONE_TOP, STONE_BOT);
+	/* a faint warm sheen at the top, as on lacquered card */
+	gfx_rrect_v(x + 3, y + 3, w - 6, fminf(60, h * .3f), 5, rgba(90, 60, 30, 40), rgba(90, 60, 30, 0));
 }
 
+/* a row, field or plain button: dark stone with a bronze edge */
 void gfx_frost(float x, float y, float w, float h) {
-	gfx_rect_v(x, y, w, h, rgba(76, 94, 114, 205), rgba(40, 54, 70, 215));
-	gfx_rect(x + 1, y + 1, w - 2, 1, rgba(255, 255, 255, 40));
-	gfx_outline(x, y, w, h, 2, 1, rgba(215, 225, 240, 153));
+	gfx_rect_v(x, y, w, h, rgba(52, 45, 41, 250), rgba(29, 25, 22, 252));
+	gfx_rect(x + 2, y + 1, w - 4, 1, rgba(255, 220, 160, 30));
+	gfx_outline(x, y, w, h, 3, 1, RIM_DARK);
 }
 
+/* what has focus: a bright gold edge, a step outside */
 void gfx_gold_ring(float x, float y, float w, float h) {
-	gfx_outline(x - 3, y - 3, w + 6, h + 6, 0, 3, C_GOLD);
-	gfx_outline(x, y, w, h, 0, 1, rgba(106, 90, 16, 200));
+	gfx_outline(x - 3, y - 3, w + 6, h + 6, 4, 2, C_GOLD_HI);
+	gfx_outline(x - 1, y - 1, w + 2, h + 2, 3, 1, rgba(42, 18, 0, 220));
 }
 
+/* a banner: ember red with a gold edge */
 void gfx_desc_bar(float x, float y, float w, float h) {
-	gfx_outline(x - 1, y - 1, w + 2, h + 2, 4, 1, rgba(11, 11, 32, 255));
-	gfx_rrect_v(x, y, w, h, 3, rgba(42, 34, 140, 255), rgba(59, 44, 182, 255));
-	gfx_outline(x, y, w, h, 3, 1, rgba(175, 175, 255, 153));
+	gfx_rrect_v(x, y, w, h, 3, rgba(231, 176, 74, 255), rgba(138, 90, 24, 255));
+	gfx_rrect_v(x + 2, y + 2, w - 4, h - 4, 2, rgba(196, 40, 26, 255), rgba(110, 14, 12, 255));
+	gfx_rect_v(x + 3, y + 3, w - 6, (h - 6) * .45f, rgba(255, 140, 80, 50), rgba(255, 140, 80, 0));
+}
+
+/* the honeycomb pattern of the box: hexagon outlines, faded downwards */
+void gfx_honeycomb(float x, float y, float w, float h, float r, Color line) {
+	float hx = r * 1.7320508f, step_y = r * 1.5f;
+	for (int row = 0; ; row++) {
+		float cy = y + row * step_y; if (cy - r > y + h) break;
+		float a = 1 - (cy - y) / h; if (a <= 0) break;
+		Color c = color_alpha(line, a);
+		for (float cx = x + (row & 1 ? hx / 2 : 0); cx - hx < x + w; cx += hx) {
+			for (int i = 0; i < 6; i++) {
+				float a0 = 3.14159265f / 3 * i + 3.14159265f / 6, a1 = a0 + 3.14159265f / 3;
+				gfx_line(cx + cosf(a0) * r, cy + sinf(a0) * r, cx + cosf(a1) * r, cy + sinf(a1) * r, 2, c);
+			}
+		}
+	}
 }
 
 void gfx_grid_patch(float x, float y, float w, float h, float cell, float span, int side, Color c) {
@@ -533,17 +606,12 @@ void gfx_grid_patch(float x, float y, float w, float h, float cell, float span, 
 	}
 }
 
-/* As Flashcube's: near black, a 24-unit grid of 2-unit lines lined up on
- * the middle of the screen, and a soft dark vignette towards the edges. */
+/* Under the board: a deep sea-green, lighter where the board sits, darker at the edges,
+ * so the playfield's own dark ground carries on to every edge of the screen. */
 void gfx_backdrop(void) {
-	float W = gfx_width();
-	gfx_rect(vl, vt, vr - vl, vb - vt, rgba(6, 6, 8, 255));
-	Color line = rgba(37, 37, 43, 255);
-	float cxm = W / 2, cym = 240;
-	for (float x = cxm - 24 * floorf((cxm - vl) / 24); x < vr; x += 24) gfx_rect(x - 1, vt, 2, vb - vt, line);
-	for (float y = cym - 24 * floorf((cym - vt) / 24); y < vb; y += 24) gfx_rect(vl, y - 1, vr - vl, 2, line);
-	Color dark = rgba(0, 0, 0, 170), none = rgba(0, 0, 0, 0);
-	float bw = (vr - vl) * 0.22f, bh = (vb - vt) * 0.24f;
+	gfx_rect(vl, vt, vr - vl, vb - vt, rgba(20, 34, 32, 255));
+	Color dark = rgba(6, 12, 12, 200), none = rgba(6, 12, 12, 0);
+	float bw = (vr - vl) * 0.25f, bh = (vb - vt) * 0.28f;
 	gfx_rect_h(vl, vt, bw, vb - vt, dark, none);
 	gfx_rect_h(vr - bw, vt, bw, vb - vt, none, dark);
 	gfx_rect_v(vl, vt, vr - vl, bh, dark, none);
@@ -634,7 +702,7 @@ static float hint_one(const char *h, float x, float cy, bool draw) {
 		}
 		w = pw + 8;
 	}
-	if (draw) gfx_text(x + w, cy, label, 12, rgba(0xdf, 0xe4, 0xff, 255), 0, 0);
+	if (draw) gfx_text(x + w, cy, label, 12, rgba(244, 234, 216, 255), 0, 0);
 	return w + gfx_text_width(label, 12);
 }
 
@@ -669,7 +737,7 @@ void gfx_pointer(float x, float y, float press, float hover) {
 	float s = 1.0f - press * 0.15f;
 	for (int pass = 0; pass < 3; pass++) {
 		float ox = pass == 0 ? 3 : 0, oy = pass == 0 ? 4 : 0, grow = pass == 2 ? 0 : 2.2f;
-		Color c = pass == 0 ? rgba(0, 0, 0, 128) : (pass == 1 ? rgba(42, 34, 140, 255) : rgba(255, 255, 255, 255));
+		Color c = pass == 0 ? rgba(0, 0, 0, 128) : (pass == 1 ? rgba(60, 24, 6, 255) : rgba(255, 246, 228, 255));
 		float bx = x + ox, by = y + oy;
 		gfx_tri(bx - grow * 0.6f, by - grow * 1.6f, bx - grow * 0.6f, by + (22 + grow * 1.4f) * s,
 		        bx + (17 + grow * 1.7f) * s, by + (16 + grow * 0.6f) * s, c);

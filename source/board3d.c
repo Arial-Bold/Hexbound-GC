@@ -192,7 +192,7 @@ static Tree *trees; static int ntrees, cap_trees;
 typedef struct { float x, z, y0, shore; } WV;
 static WV *wv; static int nwv, capwv;
 static u16 *wix; static int nwix, capwix;
-static V *wvert; static void *wbuf[1]; static void *wdl; static u32 wdl_size;
+static V *wvert; static void *wbuf[1]; static void *wdl; static u32 wdl_size; static u8 *wband;
 static void water_fill(void);
 static int w_add(float x, float y, float z, float shore) {
 	if (nwv == capwv) { capwv = capwv ? capwv * 2 : 2048; wv = realloc(wv, sizeof(WV) * (size_t)capwv); }
@@ -395,9 +395,9 @@ static void build_terrain(const HbState *s) {
 	for (int i = 0; i < MT_COUNT; i++) mesh_compile(&meshes[i]);
 	/* the water's buffer: filled once. Nothing in it moves: the ripples, the glint and the
 	 * foam's flicker are all done by Flipper (indirect texturing and scrolling texture matrices) */
-	free(wvert); free(wbuf[0]); free(wdl); wvert = NULL; wbuf[0] = NULL; wdl = NULL; wdl_size = 0;
+	free(wvert); free(wbuf[0]); free(wdl); free(wband); wvert = NULL; wbuf[0] = NULL; wdl = NULL; wdl_size = 0; wband = NULL;
 	if (nwv) {
-		wvert = calloc((size_t)nwv, sizeof(V));
+		wvert = calloc((size_t)nwv, sizeof(V)); wband = calloc((size_t)nwv, 1);
 		size_t vb = (sizeof(V) * (size_t)nwv + 31) & ~(size_t)31;
 		wbuf[0] = memalign(32, vb);
 		water_fill();
@@ -405,7 +405,7 @@ static void build_terrain(const HbState *s) {
 		wdl = memalign(32, cap); memset(wdl, 0, cap); DCInvalidateRange(wdl, cap);
 		GX_BeginDispList(wdl, cap);
 		GX_Begin(GX_TRIANGLES, GX_VTXFMT3, (u16)nwix);
-		for (int i = 0; i < nwix; i++) { u16 x = wix[i]; GX_Position1x16(x); GX_Normal1x16(x); GX_Color1x16(x); GX_TexCoord1x16(x); }
+		for (int i = 0; i < nwix; i++) { u16 x = wix[i]; GX_MatrixIndex1x8(GX_PNMTX0 + 3 * wband[x]); GX_Position1x16(x); GX_Normal1x16(x); GX_Color1x16(x); GX_TexCoord1x16(x); }
 		GX_End();
 		wdl_size = GX_EndDispList();
 	}
@@ -822,6 +822,14 @@ static void draw_trees(const Mtx v, float now, bool shadow_pass) {
  *    into sparkles as the waves pass, as the PC game's per-vertex specular does;
  *  - the bump texture read directly also flickers the foam. */
 static float w_level, w_spot[2], w_spot_r;
+/* The swell, moved by the GPU: every water vertex is tied to one of ten position matrices
+ * (its band along the wave); each frame the CPU only works out ten small lifts, and
+ * Flipper's transform unit moves the whole mesh. No vertex is touched by the CPU. */
+#define WAVE_DX .8f
+#define WAVE_DZ .6f
+#define WAVE_LEN (2.6f * TS)
+#define WAVE_AMP (.04f * TS)   /* how high the swell rises, in world units */
+#define WAVE_SPEED .55f         /* waves a second */
 static u8 *bump_img, *spot_img; static GXTexObj bump_tex, spot_tex; static bool wfx_ok;
 static void water_fill(void) {
 	double ysum = 0;
@@ -834,6 +842,10 @@ static void water_fill(void) {
 		v->c[0] = v->c[1] = v->c[2] = 255;
 		v->c[3] = (u8)fminf(255, sm * .75f * 255);
 		v->t[0] = (s16)(w->x / TS * 1024); v->t[1] = (s16)(w->z / TS * 1024);
+		/* the swell's band: where this vertex sits along the wave, in 9 steps; vertices
+		 * at the shore keep still (band 9) so the water never parts from the land */
+		float ph = (w->x * WAVE_DX + w->z * WAVE_DZ) / WAVE_LEN; ph -= floorf(ph);
+		wband[i] = w->shore > .3f ? 9 : (u8)((int)(ph * 9) % 9);
 	}
 	w_level = nwv ? (float)(ysum / nwv) : 0;
 	size_t vb = (sizeof(V) * (size_t)nwv + 31) & ~(size_t)31;
@@ -962,7 +974,21 @@ static void draw_water(float now) {
 	GX_SetNumTexGens(ntg); GX_SetNumTevStages(st);
 	lit(false);
 	vtx_arrays(wbuf[0]);
+	GX_SetVtxDesc(GX_VA_PNMTXIDX, GX_DIRECT);
+	{
+		Mtx vn9; guMtxCopy(view, vn9); vn9[0][3] = vn9[1][3] = vn9[2][3] = 0;
+		for (int k = 0; k < 10; k++) {
+			Mtx t, m; guMtxIdentity(t);
+			/* a band's lift: the swell at the middle of its ninth of the wavelength */
+			if (k < 9) t[1][3] = WAVE_AMP * sinf(6.2831853f * ((k + .5f) / 9.f - s * WAVE_SPEED));
+			guMtxConcat(view, t, m);
+			GX_LoadPosMtxImm(m, GX_PNMTX0 + 3 * k); GX_LoadNrmMtxImm(vn9, GX_PNMTX0 + 3 * k);
+		}
+	}
 	GX_CallDispList(wdl, wdl_size);
+	/* back to one matrix for everything after */
+	GX_SetVtxDesc(GX_VA_PNMTXIDX, GX_NONE);
+	{ Mtx vn9; guMtxCopy(view, vn9); vn9[0][3] = vn9[1][3] = vn9[2][3] = 0; GX_LoadPosMtxImm(view, GX_PNMTX0); GX_LoadNrmMtxImm(vn9, GX_PNMTX0); GX_SetCurrentMtx(GX_PNMTX0); }
 	/* leave the TEV as everything else expects it: no indirect lookups */
 	if (wfx_ok) { GX_SetNumIndStages(0); for (int i = 0; i < 4; i++) GX_SetTevDirect(GX_TEVSTAGE0 + i); }
 }

@@ -16,7 +16,10 @@
 #define RATE 32000
 #define BLOCK 1024                 /* samples per channel per ADPCM block */
 #define BLK_BYTES (4 + BLOCK / 2)
-#define CHUNK 1024                 /* stereo frames handed to the DSP at a time: 32 ms */
+/* stereo frames handed to the DSP at a time: 36 ms. It MUST fill whole 1152-byte pieces
+ * (288 stereo frames): libaesnd copies a buffer to the DSP in pieces that size and pads the
+ * last one with silence, so 1024 frames played a 4 ms gap every 32 ms, a crackle */
+#define CHUNK 1152
 #define NCHUNKS 6
 #define MUSIC_BASE 0x400000u       /* ARAM: the songs from 4 MB in */
 #define ARAM_TOP 0x1000000u

@@ -82,7 +82,7 @@ u32 input_down(void) { return down; }
 bool input_repeat(u32 mask) {
 	if (down & mask) return true;
 	if (!(held & mask) || !(repeat_mask & mask)) return false;
-	return repeat_timer >= 26 && ((repeat_timer - 26) % 9) == 0;   /* after ~0.43 s, then ~6.7 a second */
+	return repeat_timer >= 18 && ((repeat_timer - 18) % 5) == 0;   /* as CubeBrowser and Flashcube: after 0.3 s, then 12 a second */
 }
 float input_px(void) { return cx; }
 float input_py(void) { return cy; }
