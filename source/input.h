@@ -7,7 +7,7 @@
 #include <gccore.h>
 #include <stdbool.h>
 /* what the game reads each frame: everything since it last looked */
-typedef struct { u32 buttons; int lx, ly, rx, ry; float px, py; int pmoved; } GameInput;
+typedef struct { u32 buttons; int lx, ly, rx, ry; int lt, rt; float px, py; int pmoved; } GameInput;   /* lt, rt: the analog triggers, 0..255 */
 
 void  input_init(void);
 void  input_update(float screen_w, int pointer_speed);   /* once a frame */

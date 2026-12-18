@@ -6,7 +6,7 @@
 #include <ogc/mutex.h>
 
 static u32 held, prev_held, down;
-static int sx, sy, csx, csy;
+static int sx, sy, csx, csy, tl, tr;
 static float cx = 320, cy = 240;
 static bool moved;
 static u32 repeat_mask; static int repeat_timer;
@@ -34,7 +34,7 @@ void input_update(float screen_w, int speed_setting) {
 	PAD_ScanPads();
 	prev_held = held;
 	held = down = 0;
-	s8 x = 0, y = 0, cx2 = 0, cy2 = 0;
+	s8 x = 0, y = 0, cx2 = 0, cy2 = 0; int l = 0, r = 0;
 	/* a controller on any port works (Bluetooth adapters may use any of them) */
 	for (int c = 0; c < 4; c++) {
 		held |= PAD_ButtonsHeld(c);
@@ -44,9 +44,11 @@ void input_update(float screen_w, int speed_setting) {
 		if (abs(b) > abs(y)) y = b;
 		if (abs(d) > abs(cx2)) cx2 = d;
 		if (abs(e) > abs(cy2)) cy2 = e;
+		if (PAD_TriggerL(c) > l) l = PAD_TriggerL(c);
+		if (PAD_TriggerR(c) > r) r = PAD_TriggerR(c);
 	}
 	held &= 0x1F7F; down &= 0x1F7F;   /* the buttons, not the analog bits */
-	sx = x; sy = y; csx = cx2; csy = cy2;
+	sx = x; sy = y; csx = cx2; csy = cy2; tl = l; tr = r;
 
 	static u32 last_retrace;
 	u32 retrace = VIDEO_GetRetraceCount();
@@ -80,7 +82,7 @@ u32 input_down(void) { return down; }
 bool input_repeat(u32 mask) {
 	if (down & mask) return true;
 	if (!(held & mask) || !(repeat_mask & mask)) return false;
-	return repeat_timer >= 18 && ((repeat_timer - 18) % 5) == 0;
+	return repeat_timer >= 26 && ((repeat_timer - 26) % 9) == 0;   /* after ~0.43 s, then ~6.7 a second */
 }
 float input_px(void) { return cx; }
 float input_py(void) { return cy; }
@@ -93,7 +95,7 @@ void input_game_take(GameInput *in) {
 	LWP_MutexLock(lock);
 	if (!g_block) {
 		in->buttons = held | g_pressed;
-		in->lx = sx; in->ly = sy; in->rx = csx; in->ry = csy;
+		in->lx = sx; in->ly = sy; in->rx = csx; in->ry = csy; in->lt = tl; in->rt = tr;
 		in->pmoved = g_moved;
 	}
 	in->px = cx; in->py = cy;

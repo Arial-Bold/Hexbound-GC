@@ -465,7 +465,7 @@ static void screenRules(void) {
 		{"Moving", "Each space costs 1, plus 1 per level climbed. A figure can climb a ledge up to its Height. Dropping its Height or more is a fall. Leaving an adjacent enemy gives it a 1-die attack."},
 		{"Combat", "Dice show 3 skulls, 2 shields, 1 blank. Attacker counts skulls, defender counts shields; each extra skull is a wound. Standing higher gives +1 die."},
 		{"Winning", "Be the last army standing (a 40-round limit decides by surviving points)."},
-		{"Controls", "The Control Stick moves the pointer and A clicks: select, move and attack on the board, or choose in the panel. Hold A and move to drag the board or scroll the panel. B cancels, X ends your turn (lowers terrain in the editor), Y opens the panel. L and R turn the battlefield, the C-Stick tilts and turns it, Z zooms. The + Control Pad steps the cursor hex by hex. START opens the menu."},
+		{"Controls", "The Control Stick moves the pointer and A clicks: select, move and attack on the board, or choose in the panel. Hold A and move to drag the board or scroll the panel. B cancels, X ends your turn (lowers terrain in the editor), Y opens the panel. Hold L to zoom out and R to zoom in (press harder to zoom faster); the C-Stick turns and tilts the battlefield. The + Control Pad steps the cursor hex by hex. START opens the menu."},
 	};
 	for (unsigned i = 0; i < sizeof R_ / sizeof R_[0]; i++) { pHead(R_[i][0]); pText(R_[i][1], 12, COL_TEXT); }
 }
@@ -917,8 +917,9 @@ static void panelSide(int d) {
 }
 static bool rep(int slot, bool held) {
 	if (!held) { vs.rep[slot] = 0; return false; }
-	if (!vs.rep[slot]) { vs.rep[slot] = NOW + 320; return true; }
-	if (NOW >= vs.rep[slot]) { vs.rep[slot] = NOW + 85; return true; }
+	/* the first step at once, then after a pause, then about 6 a second */
+	if (!vs.rep[slot]) { vs.rep[slot] = NOW + 430; return true; }
+	if (NOW >= vs.rep[slot]) { vs.rep[slot] = NOW + 160; return true; }
 	return false;
 }
 static void pointer_hover(void) {
@@ -939,10 +940,26 @@ static void pointer_hover(void) {
 	}
 	vs.hover = hover;
 }
-static void zoom_step(void) {
-	static const float zs[4] = {1, 1.5f, 2.2f, 3};
-	BoardCam *c = board_cam(); int i = 0; while (i < 4 && zs[i] <= c->zoom + .01f) i++;
-	if (i >= 4) { c->zoom = 1; c->panx = c->pany = 0; } else { float k = zs[i] / c->zoom; c->zoom = zs[i]; c->panx *= k; c->pany *= k; }
+/* L and R zoom out and in smoothly while held: how far the analog trigger is pressed sets
+ * the speed (a full click is full speed); the zoom keeps a little momentum and eases to a stop */
+static float zoom_vel, zoom_last, cam_dt;
+static void zoom_update(const GameInput *in) {
+	float dt = zoom_last > 0 ? fminf(.1f, (NOW - zoom_last) / 1000.f) : 0; zoom_last = NOW; cam_dt = dt;
+	if (!S) { zoom_vel = 0; return; }
+	float tl = (in->buttons & PAD_TRIGGER_L) ? 1 : fmaxf(0, fminf(1, (in->lt - 40) / 120.f));
+	float tr = (in->buttons & PAD_TRIGGER_R) ? 1 : fmaxf(0, fminf(1, (in->rt - 40) / 120.f));
+	float want = (tr - tl) * 1.6f;                   /* log-zoom a second: full press ~5x a second */
+	zoom_vel += (want - zoom_vel) * fminf(1, dt * 12);
+	if (fabsf(zoom_vel) < .002f && want == 0) { zoom_vel = 0; return; }
+	BoardCam *c = board_cam();
+	float z = c->zoom * expf(zoom_vel * dt);
+	if (z < 1) { z = 1; if (zoom_vel < 0) zoom_vel = 0; }
+	if (z > 3.2f) { z = 3.2f; if (zoom_vel > 0) zoom_vel = 0; }
+	float k = z / c->zoom; c->zoom = z;
+	/* keep what is at the centre in the centre; as it comes back out to the widest, re-centre */
+	c->panx *= k; c->pany *= k;
+	if (zoom_vel < 0) { float e = fmaxf(0, fminf(1, (1.25f - z) / .25f)); c->panx *= 1 - e * .25f; c->pany *= 1 - e * .25f; }
+	if (z <= 1.0001f) c->panx = c->pany = 0;
 }
 static void handle_input(void) {
 	GameInput in; input_game_take(&in);
@@ -967,14 +984,16 @@ static void handle_input(void) {
 	if (vs.detail >= 0 && (pressed & (PAD_BUTTON_B | PAD_BUTTON_A))) { vs.detail = -1; return; }
 	BoardCam *cam = board_cam();
 	if ((pressed & PAD_BUTTON_Y) && S && !panelOpenScreen()) setFocus(vs.focus == F_BOARD || (!L.dock && !vs.drawerOpen) ? F_PANEL : F_BOARD);
-	if ((pressed & PAD_TRIGGER_Z) && S) zoom_step();
-	if (S && (pressed & PAD_TRIGGER_L)) vs.yawT -= 45;
-	if (S && (pressed & PAD_TRIGGER_R)) vs.yawT += 45;
+	zoom_update(&in);
 	bool onPanel = vs.pointer ? overPanel(vs.px, vs.py) : vs.focus == F_PANEL;
 	if (onPanel && abs(in.ry) > 18) { float mx = fmaxf(0, vs.contentH - L.CH); vs.dragScroll = true; vs.scroll = fmaxf(0, fminf(mx, vs.scroll - in.ry / 80.f * 9)); }
 	else if (S && !onPanel) {
-		if (abs(in.rx) > 40 && rep(2, true)) vs.yawT += in.rx > 0 ? 15 : -15; else if (abs(in.rx) <= 40) rep(2, false);
-		if (abs(in.ry) > 40 && rep(3, true)) vs.pitchT = fmaxf(22, fminf(88, vs.pitchT + (in.ry > 0 ? -8 : 8))); else if (abs(in.ry) <= 40) rep(3, false);
+		/* the C-Stick turns and tilts smoothly: the further it's pushed, the faster
+		 * (up to 75 degrees a second turning, 40 tilting), with a dead zone at rest */
+		float ax = abs(in.rx) > 16 ? (in.rx - (in.rx > 0 ? 16 : -16)) / 64.f : 0, ay = abs(in.ry) > 16 ? (in.ry - (in.ry > 0 ? 16 : -16)) / 64.f : 0;
+		ax = fmaxf(-1, fminf(1, ax)); ay = fmaxf(-1, fminf(1, ay));
+		vs.yawT += ax * fabsf(ax) * 75 * cam_dt;
+		vs.pitchT = fmaxf(22, fminf(88, vs.pitchT - ay * fabsf(ay) * 40 * cam_dt));
 	}
 	if (abs(in.ry) <= 18 && !vs.touch.on) vs.dragScroll = false;
 	/* the pointer pushed against the edge of the board pans it */
@@ -1215,10 +1234,10 @@ int ui_hints(char h[][48]) {
 	}
 	if (!S) { H("S:Point"); H("A:Choose"); H("ST:Menu"); return n; }
 	const char *p = L.dock ? "Y:Panel" : (vs.drawerOpen ? "Y:Close panel" : "Y:Open panel");
-	if (S->phase == PH_MAP && game_is_host()) { H("A:Build"); H("X:Lower"); H("L/R:Turn"); H(p); H("ST:Menu"); return n; }
-	if (S->phase == PH_DEPLOY) { H("A:Place / pick up"); H("L/R:Turn"); H("Z:Zoom"); H(p); H("ST:Menu"); return n; }
+	if (S->phase == PH_MAP && game_is_host()) { H("A:Build"); H("X:Lower"); H("L/R:Zoom"); H(p); H("ST:Menu"); return n; }
+	if (S->phase == PH_DEPLOY) { H("A:Place / pick up"); H("L/R:Zoom"); H("C:Turn"); H(p); H("ST:Menu"); return n; }
 	if (S->phase == PH_BATTLE && S->turn.stage == ST_PLAY && ctl(S->turn.seat)) { H("A:Select / move / attack"); H("B:Cancel"); H("X:End turn"); H(p); H("ST:Menu"); return n; }
-	H("S:Point"); H("L/R:Turn"); H("Z:Zoom"); H("C:Tilt"); H(p);
+	H("S:Point"); H("L/R:Zoom"); H("C:Turn / tilt"); H(p);
 	return n;
 #undef H
 }
