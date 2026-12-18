@@ -187,11 +187,10 @@ static void free_conn(Conn *c) {
 
 static int resolve(const char *host, struct in_addr *out) {
 #ifdef GEKKO
-	if (inet_aton(host, out)) return 1;
-	struct hostent *h = net_gethostbyname(host);
-	if (!h || !h->h_addr_list || !h->h_addr_list[0]) return 0;
-	memcpy(out, h->h_addr_list[0], sizeof(*out));
-	return 1;
+	/* libogc2's GameCube network stack has no DNS resolver (net_gethostbyname is Wii
+	 * only), so only numeric addresses: the LAN search and "Join by the host's address"
+	 * both give the host's IP address */
+	return inet_aton(host, out) ? 1 : 0;
 #else
 	if (inet_aton(host, out)) return 1;
 	struct hostent *h = gethostbyname(host);
