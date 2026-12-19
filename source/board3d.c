@@ -61,7 +61,9 @@ typedef struct Mesh {
 	V *v; int nv, capv;
 	u16 *ix; int ni, capi;
 	void *vbuf; void *dl; u32 dl_size; int ntri;
-	struct Mesh *next;          /* more of the same, past 65535 vertices */
+	int sec;                    /* which part of the board (1-based; 0: not used yet) */
+	float bmin[3], bmax[3];     /* its bounds, for skipping parts off the picture */
+	struct Mesh *next;          /* more of the same: other parts of the board, or past 65000 vertices */
 } Mesh;
 enum {
 	MT_TOP = 0, MT_SIDE = 12, MT_BED = 24, MT_TABLE,
@@ -73,15 +75,32 @@ static Mesh meshes[MT_COUNT];
 static GXTexObj tex_top[12], tex_side, tex_brick, tex_felt, tex_flock, tex_mist, tex_drop, tex_blob;
 static bool tex_ok[12], side_ok, brick_ok, felt_ok, flock_ok, mist_ok, drop_ok, blob_ok;
 
-/* the chunk of a mesh with room for n more vertices */
+/* The board is cut into a 4 x 4 grid of parts; each mesh keeps one chunk (display list) per
+ * part, so the parts off the picture when zoomed in are skipped whole. cur_sec is the part
+ * the next triangles go into. */
+#define NSEC 4
+static int cur_sec = 1; static float sec_size = 8;
+static void set_sector(float x, float z) {
+	float half = sec_size * NSEC / 2;
+	int i = (int)floorf((x + half) / sec_size), j = (int)floorf((z + half) / sec_size);
+	i = i < 0 ? 0 : i >= NSEC ? NSEC - 1 : i; j = j < 0 ? 0 : j >= NSEC ? NSEC - 1 : j;
+	cur_sec = 1 + j * NSEC + i;
+}
+/* the chunk of a mesh, in the current part, with room for n more vertices */
 static Mesh *room(Mesh *m, int n) {
-	while (m->next) m = m->next;
-	if (m->nv + n > 65000) { m->next = calloc(1, sizeof(Mesh)); m = m->next; }
-	return m;
+	Mesh *last = m;
+	for (Mesh *c = m; c; c = c->next) {
+		if (!c->sec && !c->nv) c->sec = cur_sec;
+		if (c->sec == cur_sec && c->nv + n <= 65000) return c;
+		last = c;
+	}
+	last->next = calloc(1, sizeof(Mesh)); last->next->sec = cur_sec;
+	return last->next;
 }
 static int mesh_vertex(Mesh *m, const float *p, const float *n, const float *uv, const float *c, float a) {
 	if (m->nv == m->capv) { m->capv = m->capv ? m->capv * 2 : 1024; m->v = realloc(m->v, sizeof(V) * (size_t)m->capv); }
 	V *v = &m->v[m->nv];
+	for (int k = 0; k < 3; k++) { if (!m->nv || p[k] < m->bmin[k]) m->bmin[k] = p[k]; if (!m->nv || p[k] > m->bmax[k]) m->bmax[k] = p[k]; }
 	for (int k = 0; k < 3; k++) { float x = p[k] * 128.f; v->p[k] = (s16)(x > 32767 ? 32767 : x < -32767 ? -32767 : x); v->n[k] = (s8)lrintf(n[k] * 63.f); }
 	for (int k = 0; k < 3; k++) { float x = c[k] < 0 ? 0 : c[k] > 1 ? 1 : c[k]; v->c[k] = (u8)lrintf(x * 255.f); }
 	v->c[3] = (u8)lrintf((a < 0 ? 0 : a > 1 ? 1 : a) * 255.f);
@@ -108,24 +127,42 @@ static void vbuf_fill(void *dst, const V *src, int nv) {
 	}
 #endif
 }
+/* A display list's size: GX_Begin counts vertices in 16 bits, so long meshes are cut into
+ * batches; a list too small for what goes in it runs past its end on the GameCube and
+ * corrupts whatever memory follows (that froze big maps with water) */
+#define DL_BATCH 65532   /* a whole number of triangles under 65536 */
+static u32 dl_cap(int nidx, int bytes_per_vertex) {
+	u32 batches = (u32)(nidx + DL_BATCH - 1) / DL_BATCH;
+	return ((u32)nidx * (u32)bytes_per_vertex + batches * 3 + 64 + 31) & ~31u;
+}
 static void mesh_compile_one(Mesh *m) {
 	free(m->vbuf); free(m->dl); m->vbuf = NULL; m->dl = NULL; m->dl_size = 0; m->ntri = m->ni / 3;
 	if (!m->ni) return;
 	size_t vb = (sizeof(V) * (size_t)m->nv + 31) & ~(size_t)31;
 	m->vbuf = memalign(32, vb); vbuf_fill(m->vbuf, m->v, m->nv);
 	DCFlushRange(m->vbuf, vb);
-	u32 cap = ((u32)m->ni * 8 + 64 + 31) & ~31u;
+	/* 8 bytes a vertex (four 16-bit indices), 3 for each GX_Begin, which counts at most
+	 * DL_BATCH vertices */
+	u32 cap = dl_cap(m->ni, 8);
 	m->dl = memalign(32, cap); memset(m->dl, 0, cap);
 	DCInvalidateRange(m->dl, cap);
 	GX_BeginDispList(m->dl, cap);
-	GX_Begin(GX_TRIANGLES, GX_VTXFMT3, (u16)m->ni);
-	for (int i = 0; i < m->ni; i++) { u16 x = m->ix[i]; GX_Position1x16(x); GX_Normal1x16(x); GX_Color1x16(x); GX_TexCoord1x16(x); }
-	GX_End();
+	for (int i0 = 0; i0 < m->ni; i0 += DL_BATCH) {
+		int n = m->ni - i0 < DL_BATCH ? m->ni - i0 : DL_BATCH;
+		GX_Begin(GX_TRIANGLES, GX_VTXFMT3, (u16)n);
+		for (int i = i0; i < i0 + n; i++) { u16 x = m->ix[i]; GX_Position1x16(x); GX_Normal1x16(x); GX_Color1x16(x); GX_TexCoord1x16(x); }
+		GX_End();
+	}
 	m->dl_size = GX_EndDispList();
+	if (!m->dl_size) { free(m->dl); m->dl = NULL; }   /* never call a list that overflowed */
+	/* the CPU copies were only for building: the GPU reads vbuf and the display list. On an
+	 * Epic board they came to several megabytes of the GameCube's 24 */
+	free(m->v); free(m->ix); m->v = NULL; m->ix = NULL; m->capv = m->capi = 0;
 }
 static void mesh_compile(Mesh *m) { for (; m; m = m->next) mesh_compile_one(m); }
 /* a triangle whose winding faces nrm, as tri() in the PC game */
 static void tri3(Mesh *m, const float *P0, const float *P1, const float *P2, const float *nrm, const float *c0, const float *c1, const float *c2, const float uv[3][2], float a) {
+	set_sector((P0[0] + P1[0] + P2[0]) / 3, (P0[2] + P1[2] + P2[2]) / 3);
 	m = room(m, 3);
 	float e1[3] = { P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2] }, e2[3] = { P2[0] - P0[0], P2[1] - P0[1], P2[2] - P0[2] };
 	float cr[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
@@ -138,13 +175,20 @@ static GXColor gxc(const char *h, u8 a) { float c[3]; hexcol(h, c); return (GXCo
 
 /* a baked model into the merged scenery: transformed by m (rotation/scale/translation in
  * world space), its colours times tint (linear 0..1, gamma-free like the PC's instance colours) */
+#ifndef GEKKO
+static const Msh *dbg_m[128]; static long dbg_t[128]; static int dbg_n;
+#endif
 static void merge_msh(const Msh *ms, const Mtx m, const float *tint) {
 	if (!ms) return;
+#ifndef GEKKO
+	{ int j = 0; while (j < dbg_n && dbg_m[j] != ms) j++; if (j == dbg_n && dbg_n < 128) dbg_m[dbg_n++] = ms; if (j < 128) for (int gi = 0; gi < ms->ng; gi++) dbg_t[j] += ms->g[gi].nt; }
+#endif
 	Mtx nm; guMtxInverse((MtxP)m, nm); guMtxTranspose(nm, nm);
 	for (int gi = 0; gi < ms->ng; gi++) {
 		const MshGroup *g = &ms->g[gi];
 		int bucket = g->kind == MK_UNLIT ? MT_SC_UNLIT : g->kind == MK_SEE ? MT_SC_SEE : g->kind == MK_CRYSTAL ? MT_SC_CRYSTAL :
 			!strcmp(g->tex, "brick") ? MT_SC_BRICK : !strcmp(g->tex, "side") ? MT_SC_SIDE : !strcmp(g->tex, "flock") ? MT_SC_FLOCK : MT_SC_LIT;
+		set_sector(m[0][3], m[2][3]);
 		Mesh *M = room(&meshes[bucket], g->nv);
 		int base = M->nv;
 		for (int i = 0; i < g->nv; i++) {
@@ -193,6 +237,8 @@ typedef struct { float x, z, y0, shore; } WV;
 static WV *wv; static int nwv, capwv;
 static u16 *wix; static int nwix, capwix;
 static V *wvert; static void *wbuf[1]; static void *wdl; static u32 wdl_size; static u8 *wband;
+/* the seams between hexes, drawn as soft lines (see draw_seams) */
+static void *seam_dl; static u32 seam_dl_size;
 static void water_fill(void);
 static int w_add(float x, float y, float z, float shore) {
 	if (nwv == capwv) { capwv = capwv ? capwv * 2 : 2048; wv = realloc(wv, sizeof(WV) * (size_t)capwv); }
@@ -208,9 +254,11 @@ static void w_tri(int a, int b, int c) {
 static void build_terrain(const HbState *s) {
 	gfx_sync();   /* the GPU may still be drawing the last frame from these buffers */
 	for (int i = 0; i < MT_COUNT; i++) mesh_free(&meshes[i]);
+	free(seam_dl); seam_dl = NULL; seam_dl_size = 0;
 	ntrees = 0; nwv = 0; nwix = 0;
 	memset(hgt, 0, sizeof hgt); memset(colTop, 0, sizeof colTop);
 	board_R = s->R ? s->R : 9;
+	sec_size = (board_R * SQ3 + 2.5f) * 2 / NSEC;   /* the grid covers the whole board and its table */
 	for (int i = 0; i < s->map.n; i++) {
 		HKey k = s->map.key[i]; int q = HQ(k), r = HR(k);
 		if (abs(q) > board_R || abs(r) > board_R || abs(q + r) > board_R) continue;
@@ -219,6 +267,10 @@ static void build_terrain(const HbState *s) {
 	}
 	float up[3] = { 0, 1, 0 };
 	float DN = low_detail ? .3f : .6f;   /* the scenery's density (the PC's "medium") */
+	/* bigger boards get sparser scenery, so an Epic board (1027 hexes) carries about 1.4 times
+	 * a Standard one's grass and pebbles rather than four times: seen whole, the tufts are a
+	 * pixel or two each, and zoomed in there is still plenty */
+	if (s->map.n > 271) DN *= fmaxf(.35f, 271.f / (float)s->map.n);
 	const Msh *m_grass = msh_get("d_grass"), *m_reed = msh_get("d_reed"), *m_pebble = msh_get("d_pebble"), *m_crystal = msh_get("d_crystal"), *m_merlon = msh_get("d_merlon");
 	for (int i = 0; i < s->map.n; i++) {
 		HKey k = s->map.key[i]; int q = HQ(k), r = HR(k);
@@ -316,7 +368,7 @@ static void build_terrain(const HbState *s) {
 			float tint[3] = { .8f + RND(j + 60) * .4f, .85f + RND(j + 70) * .35f, .7f + RND(j + 80) * .3f };
 			compose(M, a, y, b, 0, RND(j + 30) * TAU, 0, sc, sc, sc); merge_msh(m_grass, M, tint);
 		}
-		if (tt == 'm') for (int j = 0; j < (int)fmaxf(3, lrintf(8 * DN)); j++) {
+		if (tt == 'm') for (int j = 0; j < (int)fmaxf(s->map.n > 450 ? 1 : 3, lrintf(8 * DN)); j++) {   /* reeds: at least 3 a marsh hex, but not on the big boards (their 72 triangles add up) */
 			float a, b; SPOT(j + 10, .5f, .86f, a, b); float sc = .8f + RND(j + 40) * .6f;
 			float tint[3] = { .9f + RND(j + 60) * .2f, .9f, .8f };
 			compose(M, a, y, b, 0, RND(j + 30) * TAU, 0, sc, sc, sc); merge_msh(m_reed, M, tint);
@@ -378,9 +430,68 @@ static void build_terrain(const HbState *s) {
 		const char *mc = ht_get(&s->map, k); int tt = 0; for (const char *c = mc; c && *c; c++) if (*c != 't') tt = *c;
 		if (tt == 'w' || tt == 'l') continue;
 		float x, z; hexW(q, r, &x, &z);
-		char name[24]; snprintf(name, sizeof name, "dc_%s%d", s->deco.val[i], (int)(frnd(q, r, 78) * 3) % 3);
+		/* Huge and Epic boards carry three or four times the decorations: lighter copies */
+		char name[24]; snprintf(name, sizeof name, "dc_%s%d%s", s->deco.val[i], (int)(frnd(q, r, 78) * 3) % 3, s->map.n > 450 ? "@400" : "");
 		Mtx M; compose(M, x, colTop GI(k), z, 0, 0, 0, 1, 1, 1);
 		merge_msh(msh_get(name), M, NULL);
+	}
+	/* The seams. Between two hexes of the same height there is a gap of 0.026 (about a
+	 * tenth of a pixel when a whole Epic board is in view), so it came out as broken,
+	 * stair-stepped dark lines. Each seam is covered by a strip: a core as wide as the gap,
+	 * fully dark, and an edge on each side that fades to nothing. The edges' outer vertices
+	 * carry a matrix index that pushes them out across the seam by about a pixel and a half
+	 * at the current zoom (draw_seams loads those matrices every frame; there are only six
+	 * directions, so six matrices), so every seam is a soft, unbroken line
+	 * with no CPU work per seam. */
+	{
+		typedef struct { float x, z, y; s8 d; } Seam;
+		Seam *sm = malloc(sizeof(Seam) * (size_t)(s->map.n * 3 + 1)); int ns = 0;
+		for (int i = 0; i < s->map.n && sm; i++) {
+			HKey k = s->map.key[i]; int q = HQ(k), r = HR(k), h = hgt GI(k); if (!h) continue;
+			int tt = 0; for (const char *c = s->map.val[i]; *c; c++) if (*c != 't') tt = *c;
+			if (tt == 'w') continue;
+			for (int d = 0; d < 3; d++) {   /* each pair once */
+				int nq = q + NB6[d][0], nr = r + NB6[d][1]; if (H_of(nq, nr) != h) continue;
+				const char *nc = ht_get(&s->map, HK(nq, nr)); int nt = 0; for (const char *c = nc; c && *c; c++) if (*c != 't') nt = *c;
+				if (!nc || nt == 'w') continue;
+				float x, z; hexW(q, r, &x, &z);
+				sm[ns++] = (Seam){ x, z, colTop GI(k) - BEV + .002f, (s8)d };
+			}
+		}
+		if (ns) {
+			int nvq = ns * 12;   /* three quads a seam */
+			u32 cap = dl_cap(nvq, 11);   /* matrix index 1, position 3 x s16, colour RGBA8 */
+			GX_SetVtxAttrFmt(GX_VTXFMT4, GX_VA_POS, GX_POS_XYZ, GX_S16, 7);
+			GX_SetVtxAttrFmt(GX_VTXFMT4, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+			seam_dl = memalign(32, cap); memset(seam_dl, 0, cap); DCInvalidateRange(seam_dl, cap);
+			GX_BeginDispList(seam_dl, cap);
+			const float HG = (1 - RT) * .866f;   /* half the gap */
+			for (int i0 = 0; i0 < nvq; i0 += DL_BATCH) {
+				int n = nvq - i0 < DL_BATCH ? nvq - i0 : DL_BATCH;
+				GX_Begin(GX_QUADS, GX_VTXFMT4, (u16)n);
+				for (int si = i0 / 12; si < (i0 + n) / 12; si++) {
+					const Seam *e = &sm[si]; int d = e->d;
+					float ux = cosf(NA[d]), uz = sinf(NA[d]);
+					float c0x = e->x + cosf(VA[d]), c0z = e->z + sinf(VA[d]), c1x = e->x + cosf(VA[(d + 1) % 6]), c1z = e->z + sinf(VA[(d + 1) % 6]);
+					/* across the seam: A outer, A core, B core, B outer; along: corner 0, corner 1 */
+					float off[4] = { -HG, -HG, HG, HG }; u8 mi[4] = { (u8)(1 + (d + 3) % 6), 0, 0, (u8)(1 + d) }, al[4] = { 0, 255, 255, 0 };
+					for (int qd = 0; qd < 3; qd++) {
+						int a = qd, bq = qd + 1, ord[4][2] = { { a, 0 }, { a, 1 }, { bq, 1 }, { bq, 0 } };
+						for (int v = 0; v < 4; v++) {
+							int col = ord[v][0]; float cx = ord[v][1] ? c1x : c0x, cz = ord[v][1] ? c1z : c0z;
+							float px = cx + ux * off[col], pz = cz + uz * off[col];
+							GX_MatrixIndex1x8(GX_PNMTX0 + 3 * mi[col]);
+							GX_Position3s16((s16)lrintf(px * 128), (s16)lrintf(e->y * 128), (s16)lrintf(pz * 128));
+							GX_Color4u8(0, 0, 0, al[col]);
+						}
+					}
+				}
+				GX_End();
+			}
+			seam_dl_size = GX_EndDispList();
+			if (!seam_dl_size) { free(seam_dl); seam_dl = NULL; }
+		}
+		free(sm);
 	}
 	/* the felt table under the board */
 	{
@@ -393,6 +504,9 @@ static void build_terrain(const HbState *s) {
 		}
 	}
 	for (int i = 0; i < MT_COUNT; i++) mesh_compile(&meshes[i]);
+#ifndef GEKKO
+	if (getenv("HB_MESHLOG")) { for (int i = 0; i < MT_COUNT; i++) for (Mesh *m = &meshes[i]; m; m = m->next) fprintf(stderr, "mesh %d: nv %d ni %d\n", i, m->nv, m->ni); fprintf(stderr, "water: nv %d ni %d\n", nwv, nwix); for (int j = 0; j < dbg_n; j++) fprintf(stderr, "merged %p %ld\n", (void *)dbg_m[j], dbg_t[j]); }
+#endif
 	/* the water's buffer: filled once. Nothing in it moves: the ripples, the glint and the
 	 * foam's flicker are all done by Flipper (indirect texturing and scrolling texture matrices) */
 	free(wvert); free(wbuf[0]); free(wdl); free(wband); wvert = NULL; wbuf[0] = NULL; wdl = NULL; wdl_size = 0; wband = NULL;
@@ -401,13 +515,19 @@ static void build_terrain(const HbState *s) {
 		size_t vb = (sizeof(V) * (size_t)nwv + 31) & ~(size_t)31;
 		wbuf[0] = memalign(32, vb);
 		water_fill();
-		u32 cap = ((u32)nwix * 8 + 64 + 31) & ~31u;
+		/* 9 bytes a vertex: the wave band's matrix index, then four 16-bit indices */
+		u32 cap = dl_cap(nwix, 9);
 		wdl = memalign(32, cap); memset(wdl, 0, cap); DCInvalidateRange(wdl, cap);
 		GX_BeginDispList(wdl, cap);
-		GX_Begin(GX_TRIANGLES, GX_VTXFMT3, (u16)nwix);
-		for (int i = 0; i < nwix; i++) { u16 x = wix[i]; GX_MatrixIndex1x8(GX_PNMTX0 + 3 * wband[x]); GX_Position1x16(x); GX_Normal1x16(x); GX_Color1x16(x); GX_TexCoord1x16(x); }
-		GX_End();
+		for (int i0 = 0; i0 < nwix; i0 += DL_BATCH) {
+			int n = nwix - i0 < DL_BATCH ? nwix - i0 : DL_BATCH;
+			GX_Begin(GX_TRIANGLES, GX_VTXFMT3, (u16)n);
+			for (int i = i0; i < i0 + n; i++) { u16 x = wix[i]; GX_MatrixIndex1x8(GX_PNMTX0 + 3 * wband[x]); GX_Position1x16(x); GX_Normal1x16(x); GX_Color1x16(x); GX_TexCoord1x16(x); }
+			GX_End();
+		}
 		wdl_size = GX_EndDispList();
+		if (!wdl_size) { free(wdl); wdl = NULL; }
+		free(wvert); free(wband); wvert = NULL; wband = NULL;   /* only needed to build */
 	}
 }
 
@@ -596,6 +716,7 @@ static void fit_cam(float yaw, float p, float asp, float Rw, float th) {
 	fit_D = hi; fit_offy = (yt - yc) * vh / 2; fit_offx = (xc - (xl + xr) / 2) * vw / 2;
 }
 static float eye[3];
+#define FOV_T .26794919f   /* tan(15 degrees): half the 30-degree vertical field of view */
 static void update_cam(void) {
 	float yaw = cam.yaw * DEG, p = cam.pitch * DEG, asp = vw / vh, Rw = board_R * SQ3 + 1.3f, th = tanf(30 * DEG / 2);
 	fit_cam(yaw, p, asp, Rw, th);
@@ -691,20 +812,40 @@ static void tev_setup(bool tex, bool shadow, bool tint) {
 	GX_SetNumTexGens(ntg); GX_SetNumTevStages(st);
 	if (tex) GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
 }
+/* true when a chunk's box is wholly off the board's part of the screen */
+static void to_screen(const float *w, float *sx, float *sy, float *depth);
+static bool off_view(const Mesh *m) {
+	int l = 0, r = 0, t = 0, b = 0, bh = 0;
+	for (int i = 0; i < 8; i++) {
+		float p[3] = { i & 1 ? m->bmax[0] : m->bmin[0], i & 2 ? m->bmax[1] : m->bmin[1], i & 4 ? m->bmax[2] : m->bmin[2] }, sx, sy, d;
+		to_screen(p, &sx, &sy, &d);
+		if (d <= .01f) { bh++; continue; }
+		l += sx < vx0; r += sx > vx0 + vw; t += sy < vy0; b += sy > vy0 + vh;
+	}
+	if (bh) return bh == 8;   /* partly behind the eye: keep it */
+	return l == 8 || r == 8 || t == 8 || b == 8;
+}
+extern int board_tris_drawn;
+#ifndef GEKKO
+#define DRAWN(m) (board_tris_drawn += (m)->ntri)
+#else
+#define DRAWN(m) ((void)0)
+#endif
+static bool any_dl(const Mesh *m) { for (; m; m = m->next) if (m->dl) return true; return false; }
 static void draw_mesh(Mesh *m, GXTexObj *t, bool tex, bool shadow) {
-	if (!m->dl) return;
+	if (!any_dl(m)) return;
 	if (tex && t) GX_LoadTexObj(t, GX_TEXMAP0);
 	tev_setup(tex && t, shadow, false);
-	for (; m; m = m->next) { if (!m->dl) continue; vtx_arrays(m->vbuf); GX_CallDispList(m->dl, m->dl_size); }
+	for (; m; m = m->next) { if (!m->dl || off_view(m)) continue; DRAWN(m); vtx_arrays(m->vbuf); GX_CallDispList(m->dl, m->dl_size); }
 }
 /* the same, but a texture matrix scrolls the texture (lava) and a tint multiplies (pulsing glows) */
 static void draw_mesh_fx(Mesh *m, GXTexObj *t, bool tex, bool shadow, float su, float sv, GXColor tint) {
-	if (!m->dl) return;
+	if (!any_dl(m)) return;
 	if (tex && t) GX_LoadTexObj(t, GX_TEXMAP0);
 	GX_SetTevKColor(GX_KCOLOR1, tint);
 	tev_setup(tex && t, shadow, true);
 	if (tex && t) { Mtx tm; guMtxIdentity(tm); tm[0][3] = su; tm[1][3] = sv; GX_LoadTexMtxImm(tm, GX_TEXMTX1, GX_MTX2x4); GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX1); }
-	for (; m; m = m->next) { if (!m->dl) continue; vtx_arrays(m->vbuf); GX_CallDispList(m->dl, m->dl_size); }
+	for (; m; m = m->next) { if (!m->dl || off_view(m)) continue; DRAWN(m); vtx_arrays(m->vbuf); GX_CallDispList(m->dl, m->dl_size); }
 }
 
 /* the lathe-turned base in the seat's colour, with flock on top (in model space) */
@@ -855,21 +996,30 @@ static void water_fill(void) {
 static void water_fx_init(void) {
 	/* the bump texture: slopes of four waves whose wave numbers are whole, so it tiles.
 	 * IA8: A carries the x slope (the indirect S offset), I the z slope (T). */
-	enum { B = 64, SP = 64 };
-	bump_img = memalign(32, B * B * 2); spot_img = memalign(32, SP * SP);
+	enum { B = 64, SP = 64, BLEV = 5 };   /* 64, 32, 16, 8 and 4 texels: IA8 tiles are 4x4 */
+	bump_img = memalign(32, B * B * 2 * 4 / 3 + 64); spot_img = memalign(32, SP * SP);
 	if (!bump_img || !spot_img) return;
 	static const int K[4][2] = { {3, 2}, {-2, 3}, {1, -4}, {-5, -1} }; static const float A[4] = { 1, .7f, .45f, .3f };
-	float sx[B][B], sz[B][B], mx = 1e-6f;
+	static float sx[B][B], sz[B][B]; float mx = 1e-6f;   /* static: 32 KB is too much for the stack */
 	for (int y = 0; y < B; y++) for (int x = 0; x < B; x++) {
 		float gx = 0, gz = 0;
 		for (int k = 0; k < 4; k++) { float ph = TAU * (K[k][0] * x + K[k][1] * y) / B; float c = cosf(ph + k * 1.7f); gx += A[k] * K[k][0] * c; gz += A[k] * K[k][1] * c; }
 		sx[y][x] = gx; sz[y][x] = gz; mx = fmaxf(mx, fmaxf(fabsf(gx), fabsf(gz)));
 	}
-	/* GX IA8 tiles: 4x4 texels, two bytes each (A, I) */
+	/* GX IA8 tiles: 4x4 texels, two bytes each (A, I). Then the smaller mipmap levels, each
+	 * the average of the one above: far off, the ripples' slopes average out, so distant
+	 * water stops sparkling pixel by pixel as the ripples scroll */
 	u8 *o = bump_img;
-	for (int ty = 0; ty < B; ty += 4) for (int tx = 0; tx < B; tx += 4) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
-		*o++ = (u8)(128 + 127 * sx[ty + y][tx + x] / mx); *o++ = (u8)(128 + 127 * sz[ty + y][tx + x] / mx);
+	for (int lv = 0, n = B; lv < BLEV; lv++, n /= 2) {
+		if (lv) for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+			sx[y][x] = (sx[2 * y][2 * x] + sx[2 * y][2 * x + 1] + sx[2 * y + 1][2 * x] + sx[2 * y + 1][2 * x + 1]) * .25f;
+			sz[y][x] = (sz[2 * y][2 * x] + sz[2 * y][2 * x + 1] + sz[2 * y + 1][2 * x] + sz[2 * y + 1][2 * x + 1]) * .25f;
+		}
+		for (int ty = 0; ty < n; ty += 4) for (int tx = 0; tx < n; tx += 4) for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+			*o++ = (u8)lrintf(128 + 127 * sx[ty + y][tx + x] / mx); *o++ = (u8)lrintf(128 + 127 * sz[ty + y][tx + x] / mx);
+		}
 	}
+	u32 bump_bytes = (u32)(o - bump_img);
 	/* the glint: a soft spot, zero at its edge (the texture clamps). I8 tiles: 8x4 */
 	o = spot_img;
 	for (int ty = 0; ty < SP; ty += 4) for (int tx = 0; tx < SP; tx += 8) for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) {
@@ -877,9 +1027,9 @@ static void water_fx_init(void) {
 		float t = r >= 1 ? 0 : 1 - r; t = t * t; t = t * t * (3 - 2 * t);
 		*o++ = (u8)(t * 235);
 	}
-	DCFlushRange(bump_img, B * B * 2); DCFlushRange(spot_img, SP * SP);
-	GX_InitTexObj(&bump_tex, bump_img, B, B, GX_TF_IA8, GX_REPEAT, GX_REPEAT, GX_FALSE);
-	GX_InitTexObjLOD(&bump_tex, GX_LINEAR, GX_LINEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+	DCFlushRange(bump_img, bump_bytes); DCFlushRange(spot_img, SP * SP);
+	GX_InitTexObj(&bump_tex, bump_img, B, B, GX_TF_IA8, GX_REPEAT, GX_REPEAT, GX_TRUE);
+	GX_InitTexObjLOD(&bump_tex, GX_LIN_MIP_LIN, GX_LINEAR, 0, BLEV - 1, 0, GX_FALSE, GX_TRUE, GX_ANISO_1);
 	GX_InitTexObj(&spot_tex, spot_img, SP, SP, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InitTexObjLOD(&spot_tex, GX_LINEAR, GX_LINEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
 	wfx_ok = true;
@@ -1232,10 +1382,54 @@ static void draw_fx(float now) {
 
 /* ------------------------------------------------------------ the frame */
 static Highlight hl_copy[1500]; static int nhl_copy;
+/* The soft seams (see build_terrain): six matrices push the strips' outer edges out by about
+ * a pixel at the current zoom; all of them are pulled a little towards the eye so
+ * the strips win against the bevels they lie on. */
+static void draw_seams(void) {
+	if (!seam_dl) return;
+#ifndef GEKKO
+	if (getenv("HB_NOSEAMS")) return;
+#endif
+	float D = fit_D / cam.zoom, pxw = 2 * D * FOV_T / fmaxf(1, vh);   /* one pixel, in world units, at the board's centre */
+	float gap_px = 2 * (1 - RT) * .866f / pxw;
+	Mtx bias; guMtxIdentity(bias); bias[2][3] = 2.5f * pxw + .03f;   /* eye space: towards the eye */
+	Mtx vb; guMtxConcat(bias, view, vb);
+	GX_LoadPosMtxImm(vb, GX_PNMTX0);
+	for (int d = 0; d < 6; d++) {
+		Mtx t; guMtxIdentity(t); t[0][3] = cosf(NA[d]) * 1.1f * pxw; t[2][3] = sinf(NA[d]) * 1.1f * pxw;
+		Mtx m; guMtxConcat(vb, t, m); GX_LoadPosMtxImm(m, GX_PNMTX0 + 3 * (1 + d));
+	}
+	GX_ClearVtxDesc();
+	GX_SetVtxDesc(GX_VA_PNMTXIDX, GX_DIRECT); GX_SetVtxDesc(GX_VA_POS, GX_DIRECT); GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+	GX_SetVtxAttrFmt(GX_VTXFMT4, GX_VA_POS, GX_POS_XYZ, GX_S16, 7);
+	GX_SetVtxAttrFmt(GX_VTXFMT4, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+	GX_SetNumChans(1); GX_SetNumTexGens(0); GX_SetNumTevStages(1);
+	GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
+	/* about as dark as the gap reads from a little way off: a seam far narrower than a pixel
+	 * is drawn lighter, as its share of the pixels it crosses would be */
+	u8 a = (u8)(255 * fminf(.85f, .28f + .4f * gap_px));
+	GX_SetTevKColor(GX_KCOLOR2, (GXColor){ 14, 16, 14, a });
+	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+	GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K2); GX_SetTevKAlphaSel(GX_TEVSTAGE0, GX_TEV_KASEL_K2_A);
+	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
+	GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_RASA, GX_CA_KONST, GX_CA_ZERO);
+	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+	GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
+	GX_CallDispList(seam_dl, seam_dl_size);
+	GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+	GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+	GX_SetVtxDesc(GX_VA_PNMTXIDX, GX_NONE);
+	GX_LoadPosMtxImm(view, GX_PNMTX0); GX_SetCurrentMtx(GX_PNMTX0);
+	terrain_vtx_fmt();
+	lit(true);
+}
 void board_draw(float x, float y, float w, float h, const Highlight *hl, int nhl, float now) {
 	now_ms = now;
 	vx0 = x; vy0 = y; vw = w; vh = h;
 	update_cam();
+	board_tris_drawn = 0;
 	sh_anim = board_animating(); if (sh_anim) sh_dirty = true;
 	shadow_pass(now);
 	water_update(now);
@@ -1263,8 +1457,13 @@ void board_draw(float x, float y, float w, float h, const Highlight *hl, int nhl
 	}
 	for (int t = 0; t < 12; t++) { GXTexObj *st = t == 10 ? &tex_brick : &tex_side; draw_mesh(&meshes[MT_SIDE + t], st, t == 10 ? brick_ok : side_ok, true); }
 	draw_mesh(&meshes[MT_BED], &tex_top[3], tex_ok[3], true);
+	draw_seams();
 	/* the scenery and structures */
+	/* the small scenery (grass, reeds, pebbles: most of the board's triangles) takes the
+	 * two main lights (the sun and the sky); Flipper's lighting cost grows with each light per vertex */
+	GX_SetChanCtrl(GX_COLOR0, GX_ENABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT0 | GX_LIGHT2, GX_DF_CLAMP, GX_AF_NONE);
 	draw_mesh(&meshes[MT_SC_LIT], NULL, false, false);
+	lit(true);
 	draw_mesh(&meshes[MT_SC_SIDE], &tex_side, side_ok, false);
 	draw_mesh(&meshes[MT_SC_BRICK], &tex_brick, brick_ok, false);
 	draw_mesh(&meshes[MT_SC_FLOCK], &tex_flock, flock_ok, false);
@@ -1282,6 +1481,14 @@ void board_draw(float x, float y, float w, float h, const Highlight *hl, int nhl
 			float dy = f->tyaw - f->yaw; while (dy > 3.14159f) dy -= TAU; while (dy < -3.14159f) dy += TAU;
 			if (pass == 0) f->yaw += dy * .16f;
 			Pose P = pose_of(f, now); if (!P.show) continue;
+			/* off the picture: skip it (Flipper would transform and light every vertex only to
+			 * clip them); small on screen: light it with the sun and the sky, not all four */
+			float big = fmaxf(1, base_big(f->card) / 40.f), r = 1.6f * P.scl * big, c[3] = { P.x, P.y + .5f * r, P.z }, sx, sy, d;
+			to_screen(c, &sx, &sy, &d);
+			if (d < -r) continue;
+			float R = d > .01f ? r * vh * .5f / (FOV_T * d) : 1e6f;
+			if (sx + R < vx0 || sx - R > vx0 + vw || sy + R < vy0 || sy - R > vy0 + vh) continue;
+			fig_light_mask = R < 14 ? (GX_LIGHT0 | GX_LIGHT2) : (GX_LIGHT0 | GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3);
 			Mtx mv, nm, bmv, bnm; fig_matrices(f, &P, view, mv, nm, bmv, bnm);
 			if (pass == 0) {
 				GX_LoadPosMtxImm(bmv, GX_PNMTX0); GX_LoadNrmMtxImm(bnm, GX_PNMTX0); GX_SetCurrentMtx(GX_PNMTX0);
@@ -1410,6 +1617,14 @@ void board_focus(HKey k) {
 	float cx = vx0 + ins_l + uw / 2, cy = vy0 + ins_t + uh / 2, mx = uw * .32f, my = uh * .3f;
 	if (sx < cx - mx) cam.panx += (cx - mx) - sx; else if (sx > cx + mx) cam.panx -= sx - (cx + mx);
 	if (sy < cy - my) cam.pany += (cy - my) - sy; else if (sy > cy + my) cam.pany -= sy - (cy + my);
+}
+int board_tris_drawn;   /* (PC tests) the board triangles drawn last frame, after skipping parts off the picture */
+/* (PC tests) what the board's buffers take on the GameCube: CPU copies, vertex buffers and
+ * display lists */
+unsigned board_mem(void) {
+	unsigned n = 0;
+	for (int i = 0; i < MT_COUNT; i++) for (Mesh *m = &meshes[i]; m; m = m->next) n += (unsigned)(m->capv * 18 + m->capi * 2 + m->nv * 18 + m->ni * 8 + 64);
+	return n + (unsigned)(nwv * 18 * 2 + nwix * 9 + capwv * (int)sizeof(WV) + capwix * 2) + seam_dl_size;
 }
 int board_tris(void) { int n = 0; for (int i = 0; i < MT_COUNT; i++) for (Mesh *m = &meshes[i]; m; m = m->next) n += m->ntri; return n + nwix / 3; }
 

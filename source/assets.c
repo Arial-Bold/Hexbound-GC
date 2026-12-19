@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 typedef struct { char name[24]; u32 off, size; } Entry;
 static FILE *dat;
@@ -142,9 +143,11 @@ static u8 *seat_colors(FigGroup *g, int seat) {
 		memcpy(g->clr[seat], g->clr[0], (size_t)g->nv * 3);
 		for (int i = 0; i < g->nseat; i++) memcpy(g->clr[seat] + g->seat_v[i] * 3, g->seat_rgb + i * 15 + (seat - 1) * 3, 3);
 		DCFlushRange(g->clr[seat], (size_t)g->nv * 3);
+		GX_InvVtxCache();   /* new vertex data: Flipper may hold stale lines for this memory */
 	}
 	return g->clr[seat];
 }
+u8 fig_light_mask = GX_LIGHT0 | GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3;
 void fig_draw(const Fig *f, int seat, const Mtx vm, const Mtx vn, bool translucent) {
 	if (!f) return;
 	GX_ClearVtxDesc();
@@ -162,9 +165,8 @@ void fig_draw(const Fig *f, int seat, const Mtx vm, const Mtx vn, bool transluce
 		bool tr = g->mat == FM_GHOST || g->mat == FM_CLEAR;
 		if (tr != translucent) continue;
 		GX_SetArray(GX_VA_POS, g->pos, 6); GX_SetArray(GX_VA_NRM, g->nrm, 3); GX_SetArray(GX_VA_CLR0, seat_colors(g, seat), 3);
-		GX_InvVtxCache();
 		if (g->mat == FM_GLOW) GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
-		else GX_SetChanCtrl(GX_COLOR0A0, GX_ENABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT0 | GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3, GX_DF_CLAMP, GX_AF_NONE);
+		else GX_SetChanCtrl(GX_COLOR0A0, GX_ENABLE, GX_SRC_REG, GX_SRC_VTX, fig_light_mask, GX_DF_CLAMP, GX_AF_NONE);
 		if (tr) GX_SetChanMatColor(GX_ALPHA0, (GXColor){ 0, 0, 0, g->mat == FM_GHOST ? 150 : 95 });
 		GX_SetChanCtrl(GX_ALPHA0, GX_DISABLE, GX_SRC_REG, GX_SRC_REG, GX_LIGHTNULL, GX_DF_NONE, GX_AF_NONE);
 		if (!tr) GX_SetChanMatColor(GX_ALPHA0, (GXColor){ 0, 0, 0, 255 });
@@ -193,11 +195,80 @@ static void group_dl(MshGroup *g) {
 	GX_End();
 	g->dl_size = GX_EndDispList();
 }
+/* Vertex clustering: snaps a group's vertices to a grid of g cells across its box (and to
+ * the octant of their normal, so the two faces of a thin petal stay apart), merges each
+ * cell's vertices into one and drops the triangles that collapse. Only the CPU copies change
+ * (what merge_msh reads); the group's own GX arrays and display list stay as they were. */
+static int cluster_group(MshGroup *g, int cells) {
+	float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+	for (int i = 0; i < g->nv; i++) for (int k = 0; k < 3; k++) { float v = g->p[i * 3 + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+	float ext = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2])), cs = fmaxf(1e-6f, ext / (float)cells);
+	int n = g->nv, *rep = malloc(sizeof(int) * (size_t)n), *map = malloc(sizeof(int) * (size_t)n);
+	u32 *key = malloc(sizeof(u32) * (size_t)n); int nk = 0;
+	float *ap = calloc((size_t)n * 3, sizeof(float)), *an = calloc((size_t)n * 3, sizeof(float)), *ac = calloc((size_t)n * 3, sizeof(float)); int *cnt = calloc((size_t)n, sizeof(int));
+	for (int i = 0; i < n; i++) {
+		const float *p = &g->p[i * 3], *nn = &g->n[i * 3];
+		u32 kx = (u32)((p[0] - lo[0]) / cs), ky = (u32)((p[1] - lo[1]) / cs), kz = (u32)((p[2] - lo[2]) / cs);
+		u32 k = (kx & 255) | (ky & 255) << 8 | (kz & 255) << 16 | (u32)((nn[0] < 0) | (nn[1] < 0) << 1 | (nn[2] < 0) << 2) << 24;
+		int j = 0; while (j < nk && key[j] != k) j++;   /* few hundred cells: a scan is fine */
+		if (j == nk) { key[nk] = k; rep[nk] = i; nk++; }
+		map[i] = j; cnt[j]++;
+		for (int c = 0; c < 3; c++) { ap[j * 3 + c] += p[c]; an[j * 3 + c] += nn[c]; ac[j * 3 + c] += g->c[i * 3 + c]; }
+	}
+	int nt = 0;
+	for (int t = 0; t < g->nt; t++) {
+		int A = map[g->idx[t * 3]], B = map[g->idx[t * 3 + 1]], C = map[g->idx[t * 3 + 2]];
+		if (A == B || B == C || A == C) continue;
+		g->idx[nt * 3] = (u16)A; g->idx[nt * 3 + 1] = (u16)B; g->idx[nt * 3 + 2] = (u16)C; nt++;
+	}
+	for (int j = 0; j < nk; j++) {
+		float l = 0; for (int c = 0; c < 3; c++) { g->p[j * 3 + c] = ap[j * 3 + c] / cnt[j]; l += an[j * 3 + c] * an[j * 3 + c]; }
+		l = sqrtf(l); for (int c = 0; c < 3; c++) g->n[j * 3 + c] = l > 1e-6f ? an[j * 3 + c] / l : g->n[rep[j] * 3 + c];
+		for (int c = 0; c < 3; c++) g->c[j * 3 + c] = (u8)(ac[j * 3 + c] / cnt[j] + .5f);
+		if (g->uv) { g->uv[j * 2] = g->uv[rep[j] * 2]; g->uv[j * 2 + 1] = g->uv[rep[j] * 2 + 1]; }
+	}
+	g->nv = (u16)nk; g->nt = (u16)nt;
+	free(rep); free(map); free(key); free(ap); free(an); free(ac); free(cnt);
+	return nt;
+}
+/* The holiday decorations (flowers, eggs...) came from the PC game at up to 7,660 triangles
+ * each; a board carries dozens of them, hundreds on Epic, which is more than the GameCube's
+ * memory or GPU can take. Their board copies are cut to about MAX_DECO_TRIS each (a name ending
+ * "@N" asks for about N). */
+#define MAX_DECO_TRIS 1800
+static void simplify_deco(Msh *m, int budget) {
+	int total = 0; for (int i = 0; i < m->ng; i++) total += m->g[i].nt;
+	if (total <= budget) return;
+	for (int i = 0; i < m->ng; i++) {
+		MshGroup *g = &m->g[i]; int want = (int)((long)budget * g->nt / total); if (want < 12) want = 12;
+		if (g->nt <= want) continue;
+		/* keep backups so a too-coarse grid can be retried finer */
+		float *p0 = malloc(sizeof(float) * 3 * g->nv), *n0 = malloc(sizeof(float) * 3 * g->nv); u8 *c0 = malloc(3u * g->nv); u16 *i0 = malloc(sizeof(u16) * 3 * g->nt);
+		float *uv0 = g->uv ? malloc(sizeof(float) * 2 * g->nv) : NULL; u16 nv0 = g->nv, nt0 = g->nt;
+		memcpy(p0, g->p, sizeof(float) * 3 * nv0); memcpy(n0, g->n, sizeof(float) * 3 * nv0); memcpy(c0, g->c, 3u * nv0); memcpy(i0, g->idx, sizeof(u16) * 3 * nt0); if (uv0) memcpy(uv0, g->uv, sizeof(float) * 2 * nv0);
+		for (int cells = 6; cells <= 64; cells += 2) {
+			g->nv = nv0; g->nt = nt0;
+			memcpy(g->p, p0, sizeof(float) * 3 * nv0); memcpy(g->n, n0, sizeof(float) * 3 * nv0); memcpy(g->c, c0, 3u * nv0); memcpy(g->idx, i0, sizeof(u16) * 3 * nt0); if (uv0) memcpy(g->uv, uv0, sizeof(float) * 2 * nv0);
+			int got = cluster_group(g, cells);
+			if (got > want) {   /* one step too fine: go back a step and stop */
+				if (cells > 6) {
+					g->nv = nv0; g->nt = nt0;
+					memcpy(g->p, p0, sizeof(float) * 3 * nv0); memcpy(g->n, n0, sizeof(float) * 3 * nv0); memcpy(g->c, c0, 3u * nv0); memcpy(g->idx, i0, sizeof(u16) * 3 * nt0); if (uv0) memcpy(g->uv, uv0, sizeof(float) * 2 * nv0);
+					cluster_group(g, cells - 2);
+				}
+				break;
+			}
+		}
+		free(p0); free(n0); free(c0); free(i0); free(uv0);
+	}
+}
 const Msh *msh_get(const char *name) {
 	for (int i = 0; i < nmsh; i++) if (!strcmp(mshs[i].name, name)) return mshs[i].m;
 	if (nmsh >= 96) return NULL;
 	MshSlot *sl = &mshs[nmsh++]; snprintf(sl->name, sizeof sl->name, "%s", name);
-	char full[32]; snprintf(full, sizeof full, "msh/%s", name);
+	/* "dc_flower0@700": the same model cut to about 700 triangles (for the bigger boards) */
+	char base[24]; snprintf(base, sizeof base, "%s", name); int budget = MAX_DECO_TRIS; char *at = strchr(base, '@'); if (at) { budget = atoi(at + 1); *at = 0; }
+	char full[32]; snprintf(full, sizeof full, "msh/%s", base);
 	u32 n; u8 *b = read_entry(full, &n);
 	if (!b) { sl->failed = true; return NULL; }
 	Msh *m = calloc(1, sizeof *m); const u8 *p = b;
@@ -207,6 +278,9 @@ const Msh *msh_get(const char *name) {
 		MshGroup *g = &m->g[gi];
 		g->kind = p[0]; g->alpha = p[1]; memcpy(g->tex, p + 2, 13); g->tex[13] = 0;
 		g->nv = be16(p + 16); g->nt = be16(p + 18); float sc = bef(p + 20); p += 24;
+#ifndef GEKKO
+		if (getenv("HB_MSHLOG")) fprintf(stderr, "msh %s group %d: %d tris\n", name, gi, g->nt);
+#endif
 		g->has_tex = g->tex[0] && asset_tex(g->tex, &g->tex_obj);
 		bool uvs = g->tex[0] != 0;
 		g->p = malloc(sizeof(float) * 3 * g->nv); g->n = malloc(sizeof(float) * 3 * g->nv); g->c = malloc(3u * g->nv);
@@ -231,7 +305,14 @@ const Msh *msh_get(const char *name) {
 		group_dl(g);
 	}
 	free(b);
+#ifndef GEKKO
+	if (!getenv("HB_NOSIMPLIFY"))
+#endif
+	if (!strncmp(base, "dc_", 3)) simplify_deco(m, budget);
 	sl->m = m;
+#ifndef GEKKO
+	if (getenv("HB_MSHLOG")) fprintf(stderr, "mshptr %p %s\n", (void *)m, name);
+#endif
 	return m;
 }
 void msh_draw(const Msh *m, const Mtx vm, const Mtx vn, GXColor tint, bool see_pass) {

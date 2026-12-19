@@ -1196,6 +1196,8 @@ void ui_init(void) {
 	vs.yawT = -18; vs.pitchT = 48;
 	input_game_block(false);
 #ifndef GEKKO
+	if (getenv("HB_MAP")) vs.off.map = atoi(getenv("HB_MAP"));
+	if (getenv("HB_SIZE")) { int k = atoi(getenv("HB_SIZE")); vs.off.r = k >= 1 && k <= 4 ? hb_board_r[k - 1] : 0; }   /* 1 Standard .. 4 Epic */
 	/* (PC test builds) online tests without the keyboard: HB_AUTOJOIN=CODE finds and joins a room;
 	 * HB_AUTOHOST=1 hosts here and creates a 2-player game */
 	{

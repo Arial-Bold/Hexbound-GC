@@ -417,6 +417,10 @@ static void flush_prim(void) {
 /* A list made with GX_BeginDispList keeps a pointer to the recorded calls in its first bytes. */
 typedef struct { uint8_t *b; size_t n, cap; } Rec;
 static Rec *rec; static void *rec_list;
+/* the bytes the same calls take in a real display list (the indexed and matrix-index ones,
+ * which are what our lists hold), so a list too small for its contents is caught here */
+static size_t dl_real, dl_cap;
+#define DLB(n) do { if (rec) dl_real += (n); } while (0)
 static void rec_put(const void *p, size_t n) {
 	if (!rec) return;
 	if (rec->n + n > rec->cap) { rec->cap = (rec->n + n) * 2 + 256; rec->b = realloc(rec->b, rec->cap); }
@@ -440,6 +444,8 @@ static void attr_fetch_pos(const u8 *p, AttrFmt f, float *o) {
 static int clr_slot, tex_slot;
 static void set_pos(float x, float y, float z) { emit_vertex(); memset(&cv, 0, sizeof cv); clr_slot = 0; tex_slot = 0; cv.pos[0] = x; cv.pos[1] = y; cv.pos[2] = z; cv.clr[0][3] = cv.clr[1][3] = 1; have_v = 1; }
 void GX_Begin(u8 p, u8 fmt, u16 n) {
+	DLB(3);
+	prim_fmt = fmt;   /* also while recording: direct s16/s8 values are scaled by this format's fractions as they are recorded */
 	REC(OP_BEGIN, p, fmt, n);
 	prim = p; prim_fmt = fmt; prim_n = n; npv = 0; have_v = 0; clr_slot = 0;
 }
@@ -462,8 +468,8 @@ static void pos_index(int i) {
 	float p[3]; attr_fetch_pos(arr_base[GX_VA_POS] + (size_t)i * arr_stride[GX_VA_POS], vfmt[prim_fmt][GX_VA_POS], p);
 	set_pos(p[0], p[1], p[2]); clr_slot = 0;
 }
-void GX_Position1x16(u16 i) { pos_index(i); }
-void GX_Position1x8(u8 i) { pos_index(i); }
+void GX_Position1x16(u16 i) { DLB(2); pos_index(i); }
+void GX_Position1x8(u8 i) { DLB(1); pos_index(i); }
 void GX_Normal3f32(f32 x, f32 y, f32 z) { REC(OP_NRM, x, y, z); cv.nrm[0] = x; cv.nrm[1] = y; cv.nrm[2] = z; cv.has_nrm = 1; }
 void GX_Normal3s16(s16 x, s16 y, s16 z) { GX_Normal3f32(x / 16384.f, y / 16384.f, z / 16384.f); }
 void GX_Normal3s8(s8 x, s8 y, s8 z) { GX_Normal3f32(x / 64.f, y / 64.f, z / 64.f); }
@@ -475,8 +481,8 @@ static void nrm_index(int i) {
 	else { cv.nrm[0] = (int8_t)p[0] / 64.f; cv.nrm[1] = (int8_t)p[1] / 64.f; cv.nrm[2] = (int8_t)p[2] / 64.f; }
 	cv.has_nrm = 1;
 }
-void GX_Normal1x16(u16 i) { nrm_index(i); }
-void GX_Normal1x8(u8 i) { nrm_index(i); }
+void GX_Normal1x16(u16 i) { DLB(2); nrm_index(i); }
+void GX_Normal1x8(u8 i) { DLB(1); nrm_index(i); }
 void GX_Color4u8(u8 r, u8 g, u8 b, u8 a) {
 	REC(OP_CLR, r, g, b, a);
 	int s = clr_slot > 1 ? 1 : clr_slot; clr_slot++;
@@ -495,8 +501,8 @@ static void clr_index(int i) {
 	else if (f.type == GX_RGB565) GX_Color1u16(be16(p));
 	else GX_Color4u8(p[0], p[1], p[2], 255);
 }
-void GX_Color1x16(u16 i) { clr_index(i); }
-void GX_Color1x8(u8 i) { clr_index(i); }
+void GX_Color1x16(u16 i) { DLB(2); clr_index(i); }
+void GX_Color1x8(u8 i) { DLB(1); clr_index(i); }
 void GX_TexCoord2f32(f32 s, f32 t) {
 	REC(OP_TEX, s, t);
 	/* texture coordinates come in order TEX0, TEX1... */
@@ -518,15 +524,16 @@ static void tex_index(int i) {
 	float o[3]; AttrFmt g = { GX_POS_XY, f.type, f.frac }; attr_fetch_pos(p, g, o);
 	GX_TexCoord2f32(o[0], o[1]);
 }
-void GX_TexCoord1x16(u16 i) { tex_index(i); }
-void GX_TexCoord1x8(u8 i) { tex_index(i); }
-void GX_MatrixIndex1x8(u8 i) { REC(OP_MIDX, i); cur_pn = i; }
+void GX_TexCoord1x16(u16 i) { DLB(2); tex_index(i); }
+void GX_TexCoord1x8(u8 i) { DLB(1); tex_index(i); }
+void GX_MatrixIndex1x8(u8 i) { DLB(1); REC(OP_MIDX, i); if (!rec) emit_vertex(); cur_pn = i; }   /* the index belongs to the vertex that follows: finish the one before first */
 static void reset_tex_slot(void) { tex_slot = 0; }
 
-void GX_BeginDispList(void *list, u32 size) { (void)size; rec = calloc(1, sizeof *rec); rec_list = list; }
+void GX_BeginDispList(void *list, u32 size) { rec = calloc(1, sizeof *rec); rec_list = list; dl_real = 0; dl_cap = size; }
 u32 GX_EndDispList(void) {
 	if (!rec) return 0;
 	Rec *r = rec; rec = NULL;
+	if (dl_real > dl_cap) { fprintf(stderr, "gxemu: display list overflow: %zu bytes into a %zu-byte list (the GameCube returns 0 and the list is junk)\n", dl_real, dl_cap); abort(); }
 	memcpy(rec_list, &r, sizeof r);
 	return (u32)(r->n > 32 ? r->n : 32);
 }
@@ -545,7 +552,7 @@ void GX_CallDispList(const void *list, u32 nbytes) {
 		case OP_NRM: GX_Normal3f32(a[0], a[1], a[2]); break; case OP_NIDX: nrm_index((int)a[0]); break;
 		case OP_CLR: GX_Color4u8((u8)a[0], (u8)a[1], (u8)a[2], (u8)a[3]); break; case OP_CIDX: clr_index((int)a[0]); break;
 		case OP_TEX: GX_TexCoord2f32(a[0], a[1]); break; case OP_TIDX: tex_index((int)a[0]); break;
-		case OP_MIDX: cur_pn = (u32)a[0]; break;
+		case OP_MIDX: GX_MatrixIndex1x8((u8)a[0]); break;
 		case OP_END: GX_End(); break;
 		}
 	}

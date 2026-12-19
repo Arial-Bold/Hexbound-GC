@@ -20,6 +20,10 @@ INCLUDES	:=	source
 # every number exactly as the PC game does (the games stay the same over the network)
 CFLAGS	= -g -O2 -Wall -Wno-unused -Wno-misleading-indentation -ffp-contract=off -ffunction-sections -fdata-sections $(MACHDEP) $(INCLUDE) -DHW_DOL
 CXXFLAGS	=	$(CFLAGS)
+# The drawing code may use fast float maths: it only feeds the GPU, and a last-bit
+# difference changes nothing you can see. The rules (source/rules) and the network code
+# keep exact IEEE maths, so the game stays in step with the PC/Mac app's results.
+board3d.o gfx.o dice3d.o assets.o: CFLAGS += -ffast-math -ffp-contract=fast
 LDFLAGS	=	-g $(MACHDEP) -Wl,--gc-sections -Wl,-Map,$(notdir $@).map
 
 # libfat reads the SD card, libbba is the network adapter, libaesnd plays the sound; all before libogc

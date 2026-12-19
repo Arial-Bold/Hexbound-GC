@@ -24,9 +24,14 @@ static int btn(const char *s) {
 }
 static int phase_of(const char *s) { static const char *n[] = {"lobby", "map", "draft", "deploy", "battle", "over"}; for (int i = 0; i < 6; i++) if (!strcmp(s, n[i])) return i; return -1; }
 extern int pcemu_fast;
+extern int board_tris_drawn;
+extern unsigned board_mem(void);
+#include <time.h>
+static double wall(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
 void pcemu_vsync(void) {
 	frame++;
-	pcemu_fast = until_phase >= 0;
+	{ static double last; double n = wall(); if (last && n - last > .1 && getenv("HB_SLOW")) fprintf(stderr, "slowframe %d: %.0f ms\n", frame, (n - last) * 1000); last = n; }
+	pcemu_fast = until_phase >= 0 || getenv("HB_NORASTER") != NULL;
 	if (held_n > 0) { pcemu_pad[0].held = held_btn; if (--held_n == 0) { held_btn = 0; } return; }
 	pcemu_pad[0].held = 0;
 	if (until_phase >= 0) {
@@ -42,7 +47,7 @@ void pcemu_vsync(void) {
 		if (!strcmp(cmd, "point")) { input_warp((float)atof(a), (float)atof(b)); wait_n = 2; return; }
 		if (!strcmp(cmd, "press")) { held_btn = (u16)btn(a); held_n = 2; return; }
 		if (!strcmp(cmd, "hold")) { held_btn = (u16)btn(a); held_n = atoi(b); return; }
-		if (!strcmp(cmd, "snap")) { char p[300]; snprintf(p, sizeof p, "pc/shots/%s.ppm", a); pcemu_save_ppm(p, settings_get().video.widescreen); { const HbState *v = game_view(); int nu = 0; if (v) for (int i = 0; i < v->nunits; i++) if (v->units[i].hp > 0 && v->units[i].k != HNONE) nu++; fprintf(stderr, "[test] %s saved (frame %ld) terrain+scenery tris %d, figures on board %d\n", a, frame, board_tris(), nu); } continue; }
+		if (!strcmp(cmd, "snap")) { char p[300]; snprintf(p, sizeof p, "pc/shots/%s.ppm", a); pcemu_save_ppm(p, settings_get().video.widescreen); { const HbState *v = game_view(); int nu = 0; if (v) for (int i = 0; i < v->nunits; i++) if (v->units[i].hp > 0 && v->units[i].k != HNONE) nu++; fprintf(stderr, "[test] %s saved (frame %ld) terrain+scenery tris %d (drawn %d), figures on board %d, board memory %.1f MB\n", a, frame, board_tris(), board_tris_drawn, nu, board_mem() / 1048576.0); } continue; }
 		if (!strcmp(cmd, "until")) { until_phase = phase_of(a); until_max = b[0] ? atoi(b) : 20000; return; }
 		if (!strcmp(cmd, "detail")) { extern void ui_debug_detail(int); ui_debug_detail(atoi(a)); wait_n = 3; return; }
 		if (!strcmp(cmd, "quit")) exit(0);

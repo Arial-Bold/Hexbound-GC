@@ -27,6 +27,7 @@ typedef struct {
 	float sh_scale; s16 *sh_pos; void *sh_dl; u32 sh_dl_size;
 } Fig;
 const Fig *fig_get(int card);     /* NULL if it can't be read */
+extern u8 fig_light_mask;   /* the lights fig_draw uses: fewer for figures small on screen */
 void fig_draw(const Fig *f, int seat, const Mtx view_model, const Mtx view_normal, bool translucent_pass);
 void figs_release_all(void);      /* drop the loaded miniatures (a new game) */
 
