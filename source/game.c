@@ -23,7 +23,7 @@ static volatile bool running;
 #define QN 32
 static GameAction queue[QN]; static int qh, qt;
 static char bot_speed[8] = "normal";
-static volatile bool paused;
+static volatile bool paused, hold;
 static volatile int thinking = -1;
 static char my_name[24];
 static char toast_msg[160]; static double toast_at;
@@ -45,19 +45,26 @@ static void on_commit(HbState *s) { changed(s); if (!hb.local) onl_on_commit(s);
 void game_toast_set(const char *m) { snprintf(toast_msg, sizeof toast_msg, "%s", m); toast_at = now_ms(); }
 const char *game_toast(float now) { (void)now; return toast_msg[0] && now_ms() - toast_at < 2800 ? toast_msg : NULL; }   /* (its own clock: the caller's counts from the start) */
 static void save_path(char *p, size_t n) { storage_path(p, n, "offline_game.json"); }
+/* whether there's a game to continue: read from the card once, then kept up to date by
+ * each save (the main menu asks every frame; it used to read the file every time) */
+static volatile int save_state = -1;
+static bool save_continuable(const char *t, size_t n) { return t && strstr(t, "\"phase\":\"over\"") == NULL && n > 20; }
+/* the state is turned into text here, under the game's lock (quick); the card is written by
+ * the background writer, so moves, rolls and the bots never wait on the SD card */
 static void save_now(void) {
 	if (!have_game || !hb.local || !storage_ok()) return;
 	char path[300]; save_path(path, sizeof path);
 	size_t n; char *j = hb_state_to_json(&S, &n);
-	if (j) { storage_write_atomic(path, j, n); free(j); }
+	if (j) { save_state = save_continuable(j, n); storage_write_later(path, j, n); free(j); }
 }
 bool game_has_save(void) {
-	char path[300]; save_path(path, sizeof path);
-	size_t n; char *t = storage_read(path, &n);
-	if (!t) return false;
-	bool ok = strstr(t, "\"phase\":\"over\"") == NULL && n > 20;
-	free(t);
-	return ok;
+	if (save_state < 0) {
+		char path[300]; save_path(path, sizeof path);
+		size_t n = 0; char *t = storage_ok() ? storage_read(path, &n) : NULL;
+		save_state = save_continuable(t, n);
+		free(t);
+	}
+	return save_state == 1;
 }
 
 void game_init(void) {
@@ -78,15 +85,17 @@ void game_init(void) {
 	t = storage_read(path, &n);
 	if (t) { snprintf(my_name, sizeof my_name, "%s", t); my_name[strcspn(my_name, "\r\n")] = 0; free(t); }
 	hb_on_commit = on_commit;
+	(void)game_has_save();   /* look for a saved game now, not while the menu draws */
 }
 void game_set_name(const char *name) {
 	snprintf(my_name, sizeof my_name, "%s", name);
 	char path[300]; storage_path(path, sizeof path, "name.txt");
-	storage_write_atomic(path, my_name, strlen(my_name));
+	storage_write_later(path, my_name, strlen(my_name));
 }
 const char *game_name(void) { return my_name; }
 void game_set_bot_speed(const char *s) { snprintf(bot_speed, sizeof bot_speed, "%s", s); }
 void game_set_paused(bool p) { paused = p; }
+void game_set_hold(bool h) { hold = h; }
 bool game_paused(void) { return paused; }
 int game_thinking(void) { return thinking; }
 bool game_local(void) { return hb.local; }
@@ -231,7 +240,7 @@ static double delay_base(void) { return !strcmp(bot_speed, "slow") ? 1100 : !str
 static double bot_next;     /* when the next bot step may happen */
 static void bots_step(double now) {
 	HbState *s = &S;
-	if (!have_game || !hb.local || paused || now < bot_next) return;
+	if (!have_game || !hb.local || paused || hold || now < bot_next) return;
 	/* rolls the bots make for themselves */
 	if (s->has_pend && s->pend.present) {
 		int r = pendRoller(s);
@@ -273,6 +282,7 @@ static void *game_main(void *arg) {
 		if (!did) usleep(4000);
 	}
 	LWP_MutexLock(lock); if (save_at) save_now(); LWP_MutexUnlock(lock);
+	storage_flush();
 	return NULL;
 }
 void game_start_thread(void) {

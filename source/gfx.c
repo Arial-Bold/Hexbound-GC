@@ -28,7 +28,8 @@ static Color mix(Color a, Color b, float t) {
 	t = clamp01(t);
 	return rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
 }
-const Color C_TEXT = { 238, 241, 246, 255 }, C_SOFT = { 201, 210, 238, 255 }, C_TITLE = { 115, 146, 255, 255 };
+/* the tabletop look's parchment text and gold titles (Settings and the keyboard use these too) */
+const Color C_TEXT = { 244, 234, 216, 255 }, C_SOFT = { 217, 205, 183, 255 }, C_TITLE = { 242, 193, 78, 255 };
 const Color C_GOLD = { 231, 176, 74, 255 }, C_GOLD_HI = { 255, 224, 138, 255 }, C_DIM = { 150, 140, 125, 255 };
 
 /* ================================================================== video */
@@ -666,6 +667,20 @@ static float hint_icon(const char *key, const char *label, float x, float cy, bo
 		int f = anim_frame(4, 2.5f);
 		if (draw) { gfx_button(f == 1 ? BTN_L_C : BTN_L, x, cy - S / 2, S, 1); gfx_button(f == 3 ? BTN_R_C : BTN_R, x + S - 2, cy - S / 2, S, 1); }
 		return S * 2 - 2;
+	}
+	if (!strcmp(key, "ST")) {
+		float tw = gfx_title_width("START", 14), pw = roundf(tw + 16), ph = 18, y = roundf(cy - ph / 2);
+		if (draw) {
+			gfx_rrect_v(x, y, pw, ph, ph / 2, rgba(222, 224, 230, 255), rgba(150, 153, 162, 255));
+			gfx_outline(x, y, pw, ph, ph / 2, 1, rgba(40, 40, 48, 255));
+			gfx_title(x + pw / 2, cy + .5f, "START", 14, rgba(34, 34, 42, 255), 1, 0);
+		}
+		return pw;
+	}
+	if (!strcmp(key, "Z")) {
+		const float W = 42;   /* the art fills the width of its cell, a third as tall */
+		if (draw) gfx_button(BTN_Z, x, cy - W / 2, W, 1);
+		return W;
 	}
 	int id = -1;
 	if (!strcmp(key, "A")) id = BTN_A; else if (!strcmp(key, "B")) id = BTN_B; else if (!strcmp(key, "X")) id = BTN_X;

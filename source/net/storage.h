@@ -13,6 +13,12 @@ const char *storage_program_file(void);          /* the running .dol, or NULL if
 void  storage_path(char *out, size_t cap, const char *name);   /* a file in the app's folder */
 char *storage_read(const char *path, size_t *len);             /* malloc'd, NUL-terminated; NULL if missing */
 bool  storage_write_atomic(const char *path, const void *data, size_t len);
+/* (storage_bg.c) the same, from a background thread, so the caller never waits on the card:
+ * the data is copied, and a newer copy of the same file replaces one not yet written.
+ * storage_read waits for a file that is being written; storage_flush waits for them all. */
+bool  storage_write_later(const char *path, const void *data, size_t len);
+bool  storage_writing(const char *path);         /* that file (NULL: any) is still to be written */
+void  storage_flush(void);
 bool  storage_is_file(const char *path);
 bool  storage_is_dir(const char *path);
 char *storage_read_other_cacert(size_t *len);    /* another app's cacert.pem on the card */

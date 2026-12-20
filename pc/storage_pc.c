@@ -13,6 +13,7 @@ const char *storage_app_dir(void) { return dir; }
 const char *storage_program_file(void) { return NULL; }
 void storage_path(char *out, size_t cap, const char *name) { snprintf(out, cap, "%s/%s", dir, name); }
 char *storage_read(const char *path, size_t *len) {
+	if (storage_writing(path)) storage_flush();
 	FILE *f = fopen(path, "rb"); if (!f) return NULL;
 	fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
 	char *b = malloc((size_t)n + 1); size_t got = fread(b, 1, (size_t)n, f); fclose(f); b[got] = 0; if (len) *len = got; return b;

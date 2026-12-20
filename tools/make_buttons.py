@@ -3,7 +3,7 @@
 by Toomai Glittershine, CC BY-SA 4.0, in tools/buttons/) packed into one RGB5A3 texture
 atlas that GX reads directly. Needs rsvg-convert and Pillow.
     python3 tools/make_buttons.py"""
-import os, subprocess, io, sys
+import os, re, subprocess, io, sys
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,12 +14,31 @@ names = sorted(f[len('ButtonIcon-GCN-'):-4] for f in os.listdir(SRC) if f.endswi
 rows = (len(names) + COLS - 1) // COLS
 W, H = CELL * COLS, CELL * rows
 atlas = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+# The face buttons' letters are moulded in a darker shade of the button, which is lost at
+# the size of the hints bar: they're drawn in white on A, B and Z, and near-black on X and Y
+LETTERS = {'A': ('path4204', 'path4222'), 'B': ('path4204', 'path4222'), 'Z': ('path4164', 'path4175'),
+           'X': ('path4320', 'path4325'), 'Y': ('path4320', 'path4325')}
+LETTER_INK = {'A': '#ffffff', 'B': '#ffffff', 'Z': '#ffffff', 'X': '#262626', 'Y': '#262626'}
+def recolour(svg, pid, col):
+    # the fill in the style of the element with this id (the id comes before or after the style)
+    svg = re.sub(r'(<path(?=[^>]*\bid="%s")[^>]*?fill:)#[0-9a-fA-F]{6}' % pid, r'\g<1>' + col, svg, count=1, flags=re.S)
+    return svg
 for i, n in enumerate(names):
     svg = open(os.path.join(SRC, 'ButtonIcon-GCN-%s.svg' % n), encoding='utf-8').read()
     if n == 'Start-Pause':   # its black "START/PAUSE" lettering would vanish on the dark hints bar
         svg = svg.replace('fill:#000000', 'fill:#c9cdd8')
+    for pid in LETTERS.get(n, ()):
+        svg = recolour(svg, pid, LETTER_INK[n])
     png = subprocess.run(['rsvg-convert', '-w', str(CELL * 4), '-h', str(CELL * 4)], input=svg.encode('utf-8'), capture_output=True, check=True).stdout
-    im = Image.open(io.BytesIO(png)).convert('RGBA').resize((CELL - 2, CELL - 2), Image.LANCZOS)
+    im = Image.open(io.BytesIO(png)).convert('RGBA')
+    if n in LETTERS:
+        # one button alone: cropped to its own shape and scaled to fill the cell, so B, X, Y
+        # and Z show as large as A (the art keeps the controller's sizes, and B was a dot)
+        im = im.crop(im.getbbox()); w, h = im.size; k = (CELL - 2) / max(w, h)
+        im = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+        cell = Image.new('RGBA', (CELL - 2, CELL - 2), (0, 0, 0, 0)); cell.paste(im, ((CELL - 2 - im.size[0]) // 2, (CELL - 2 - im.size[1]) // 2)); im = cell
+    else:
+        im = im.resize((CELL - 2, CELL - 2), Image.LANCZOS)
     atlas.paste(im, ((i % COLS) * CELL + 1, (i // COLS) * CELL + 1))
 px = atlas.load()
 def rgb5a3(r, g, b, a):

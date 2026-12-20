@@ -732,6 +732,7 @@ static void update_cam(void) {
 	float dx = -2 * ox / vw, dy = 2 * oy / vh;
 	proj[0][2] += -dx; proj[1][2] += -dy;   /* clip.x += dx * clip.w, and clip.w = -eye.z */
 }
+void board_cam_update(void) { if (vw > 0 && vh > 0) update_cam(); }
 static void to_screen(const float *w, float *sx, float *sy, float *depth) {
 	float e[3]; for (int r = 0; r < 3; r++) e[r] = view[r][0] * w[0] + view[r][1] * w[1] + view[r][2] * w[2] + view[r][3];
 	float c[4]; for (int r = 0; r < 4; r++) c[r] = proj[r][0] * e[0] + proj[r][1] * e[1] + proj[r][2] * e[2] + proj[r][3];
@@ -1523,8 +1524,13 @@ void board_draw(float x, float y, float w, float h, const Highlight *hl, int nhl
 		case HL_ZONE: { GXColor c = gxc(hb_seat_color[H->seat % 6], 255); c.a = (u8)(H->strong ? 107 : 61); hex_poly(H->k, .004f, 0, .93f, c); c.a = 230; hex_poly(H->k, .005f, .74f, .82f, c); break; }
 		case HL_MOVE: hex_poly(H->k, .004f, 0, .93f, (GXColor){ 255, 237, 153, 56 }); hex_poly(H->k, .005f, .72f, .8f, (GXColor){ 255, 217, 102, 242 }); break;
 		case HL_PATH: hex_poly(H->k, .006f, 0, .5f, (GXColor){ 255, 255, 255, 110 }); break;
-		case HL_CURSOR: hex_poly(H->k, .006f, .86f, .95f, (GXColor){ 255, 255, 255, (u8)(242 * pulse) }); break;
-		case HL_HOVER: hex_poly(H->k, .006f, .86f, .95f, (GXColor){ 255, 255, 255, 242 }); break;
+		case HL_CURSOR: case HL_HOVER: {
+			float k = H->kind == HL_CURSOR ? pulse : 1;
+			hex_poly(H->k, .005f, 0, .80f, (GXColor){ 255, 255, 255, (u8)(30 + 26 * k) });
+			hex_poly(H->k, .0055f, .80f, 1.0f, (GXColor){ 20, 12, 4, 170 });
+			hex_poly(H->k, .006f, .83f, .97f, (GXColor){ 255, 255, (u8)(215 + 40 * k), (u8)(200 + 55 * k) });
+			break;
+		}
 		default: break;
 		}
 	}

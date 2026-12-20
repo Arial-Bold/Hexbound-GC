@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "app.h"
 #include "assets.h"
@@ -141,6 +142,9 @@ int app_main(int argc, char **argv) {
 		else if (osk_is_open()) osk_update();
 		else if (data_missing && (input_down() & PAD_BUTTON_B)) app_request_exit();
 		if (video_changed) { video_changed = false; AppSettings v = settings_get(); gfx_set_video(&v.video); ui_video_changed(); }
+#ifndef GEKKO
+		struct timespec ft0; clock_gettime(CLOCK_MONOTONIC, &ft0);
+#endif
 		if (!data_missing) ui_update(now);
 		if (ui_quit()) app_request_exit();
 
@@ -150,16 +154,21 @@ int app_main(int argc, char **argv) {
 		settings_draw();
 		osk_draw();
 		draw_hints();   /* last, so it stays bright over Settings and the keyboard */
+#ifndef GEKKO
+		if (getenv("HB_FRAMETIME")) { struct timespec ft1; clock_gettime(CLOCK_MONOTONIC, &ft1); static double acc; static int nf; acc += (ft1.tv_sec - ft0.tv_sec) * 1e3 + (ft1.tv_nsec - ft0.tv_nsec) / 1e6; if (++nf == 30) { fprintf(stderr, "frametime %.2f ms\n", acc / nf); acc = 0; nf = 0; } }
+#endif
 		bool modal = settings_is_open() || osk_is_open();
 		hover_anim += (((ui_pointer_hover() && !modal) ? 1.0f : 0.0f) - hover_anim) * 0.25f;
 		if (ui_pointer_shown() || modal || data_missing) gfx_pointer(input_px(), input_py(), input_press(), hover_anim);
-		if (s.show_fps) { float a0 = 0, a1 = gfx_width() - gfx_safe_x(); ui_hint_area(&a0, &a1); gfx_fps_draw(a1); }
+		/* (not over Settings or the keyboard: it sat on the Settings title) */
+		if (s.show_fps && !modal) { float a0 = 0, a1 = gfx_width() - gfx_safe_x(); ui_hint_area(&a0, &a1); gfx_fps_draw(a1); }
 		gfx_end();
 	}
 	gfx_sync();
 	game_stop();
 	audio_shutdown();
 	settings_save();
+	storage_flush();   /* the background writer finishes the saves before we leave */
 	exit_to_launcher();
 	return 0;
 }

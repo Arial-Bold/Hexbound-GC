@@ -137,6 +137,13 @@ void dice3d_draw(float x, float y, float w, float h, float now) {
 	GXTexObj blob; bool blob_ok = asset_tex("blob", &blob);
 	int n = ndice, cols = n < 6 ? n : 6; float span = cols * 1.32f + 2.5f;
 	guVector cp = { 0, 12.5f + span * .35f, 7.5f + span * .25f }, tg = { 0, 0, .4f }, upv = { 0, 1, 0 };
+	/* a narrow picture (4:3 with the panel open) would cut the outer dice off: step back until
+	 * the row fits across it with a die's width to spare */
+	{
+		float need = cols * 1.35f / 2 + 1.1f, dx = cp.x - tg.x, dy = cp.y - tg.y, dz = cp.z - tg.z, dist = sqrtf(dx * dx + dy * dy + dz * dz);
+		float half = dist * tanf(16 * 3.14159265f / 180) * (w / h);
+		if (half < need) { float k = need / half; cp.x = tg.x + dx * k; cp.y = tg.y + dy * k; cp.z = tg.z + dz * k; }
+	}
 	Mtx view; guLookAt(view, &cp, &upv, &tg);
 	Mtx44 proj; guPerspective(proj, 32, w / h, .1f, 100);
 	gfx_3d_begin(x, y, w, h);

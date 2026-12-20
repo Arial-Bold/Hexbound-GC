@@ -63,7 +63,7 @@ void settings_save(void) {
 	         s.video.widescreen ? "16:9" : "4:3", s.video.full_width ? "full" : "standard", s.video.overscan,
 	         s.pointer_speed, s.detail, s.bot_speed, s.music, s.sfx, s.show_fps ? 1 : 0, s.launcher);
 	storage_path(path, sizeof(path), "hexbound.ini");
-	storage_write_atomic(path, t, strlen(t));
+	storage_write_later(path, t, strlen(t));
 }
 
 void settings_set_value(const char *key, const char *val) {
@@ -312,42 +312,42 @@ void settings_draw(void) {
 	gfx_rect(-200, -100, W + 400, 700, rgba(0, 0, 0, 150));
 	float pw = PW, px = px0(), py = PY0, ph = PH;
 	gfx_panel(px, py, pw, ph);
-	gfx_text(px + 16, py + 17, "Settings", 15, C_TITLE, 0, 200);
+	/* the tabletop look, as the game's panel: a gold title on black stone, parchment rows, the
+	 * chosen row in a gold ring with gold arrows, and what it does on a parchment card */
+	gfx_title(px + 16, py + 17, "SETTINGS", 20, C_TITLE, 0, 200);
 	char ver[40];
 	snprintf(ver, sizeof(ver), "Hexbound Legends %s", app_version);
-	gfx_text(px + pw - 16, py + 17, ver, 15, C_SOFT, 2, 220);
-	gfx_rect(px + 10, py + 31, pw - 20, 1, rgba(200, 210, 230, 71));
+	gfx_text(px + pw - 16, py + 17, ver, 13, C_SOFT, 2, 220);
+	gfx_rect_h(px + 10, py + 31, pw - 20, 1, rgba(184, 129, 42, 200), rgba(184, 129, 42, 0));
 	for (int i = 0; i < S_ROWS; i++) {
-		float x = px + 8, y = py + 38 + i * PITCH, w = pw - 16, cy = y + RH / 2.0f;
+		float x = px + 8, y = roundf(py + 38 + i * PITCH), w = pw - 16, cy = y + RH / 2.0f;
 		bool on = i == row;
 		if (on) {
-			gfx_rrect_v(x, y, w, RH, 3, rgba(140, 160, 180, 87), rgba(70, 90, 110, 56));
-			gfx_grid_patch(x + 1, y + 1, w - 2, RH - 2, 7, 0.45f, -1, rgba(200, 235, 245, 51));
-			gfx_outline(x, y, w, RH, 3, 1, rgba(215, 225, 240, 153));
+			gfx_rrect_v(x, y, w, RH, 3, rgba(231, 176, 74, 46), rgba(231, 176, 74, 20));
+			gfx_outline(x, y, w, roundf(RH), 3, 1, C_GOLD_HI);
 		}
-		gfx_text(px + 20, cy, row_label[i], 14, C_TEXT, 0, 230);
+		gfx_text(px + 20, cy, row_label[i], 14, on ? C_TEXT : C_SOFT, 0, 230);
 		char buf[24];
 		const char *v = row_value(i, buf, sizeof(buf));
 		float right = px + pw - 20;
-		if (v[0] == 2) gfx_text(right, cy, v + 1, 14, C_TEXT, 2, 250);   /* information: no arrows */
+		Color ac = on ? C_GOLD_HI : C_GOLD;
+		if (v[0] == 2) gfx_text(right, cy, v + 1, 14, C_SOFT, 2, 250);   /* information: no arrows */
 		else if (v[0]) {                                                  /* a choice: between arrows */
 			float vw = fminf(gfx_text_width(v, 14), 200);
-			gfx_tri(right, cy, right - 9, cy - 7, right - 9, cy + 7, C_TEXT);
+			gfx_tri(right, cy, right - 9, cy - 7, right - 9, cy + 7, ac);
 			gfx_text(right - 19, cy, v, 14, C_TEXT, 2, 200);
 			float lx = right - 19 - vw - 10;
-			gfx_tri(lx - 9, cy, lx, cy - 7, lx, cy + 7, C_TEXT);
+			gfx_tri(lx - 9, cy, lx, cy - 7, lx, cy + 7, ac);
 		}
 	}
 	/* what the chosen setting does (or a question, like keeping a new resolution) */
-	float dy = py + ph - 10 - 44, dx = px + 10, dw = pw - 20;
-	gfx_outline(dx - 1, dy - 1, dw + 2, 46, 4, 1, rgba(11, 11, 32, 255));
-	gfx_rrect_v(dx, dy, dw, 44, 3, rgba(0x2a, 0x22, 0x8c, 255), rgba(0x3b, 0x2c, 0xb6, 255));
-	gfx_grid_patch(dx + 1, dy + 1, dw - 2, 42, 7, 0.30f, 1, rgba(190, 190, 255, 41));
-	gfx_outline(dx, dy, dw, 44, 3, 1, rgba(175, 175, 255, 153));
-	Color dc = rgba(0xec, 0xeb, 0xff, 255);
+	float dy = roundf(py + ph - 10 - 44), dx = px + 10, dw = pw - 20;
+	gfx_rrect_v(dx, dy, dw, 44, 3, rgba(239, 230, 210, 255), rgba(217, 205, 178, 255));
+	gfx_outline(dx, dy, dw, 44, 3, 1, rgba(122, 90, 36, 255));
+	Color dc = rgba(42, 30, 18, 255);
 	if (status1[0]) {
 		gfx_text(dx + 12, dy + 13, status1, 13, dc, 0, dw - 24);
-		gfx_text(dx + 12, dy + 31, status2, 13, rgba(0xc9, 0xc6, 0xff, 255), 0, dw - 24);
+		gfx_text(dx + 12, dy + 31, status2, 13, rgba(142, 27, 27, 255), 0, dw - 24);
 	} else {
 		static char lines[4][160];
 		int n = wrap(help[row][1], 13, dw - 24, lines, 2);

@@ -51,6 +51,7 @@ void storage_path(char *out, size_t cap, const char *name) { snprintf(out, cap, 
 
 char *storage_read(const char *path, size_t *len_out) {
     if (len_out) *len_out = 0;
+    if (storage_writing(path)) storage_flush();   /* a save of it is still on its way */
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);

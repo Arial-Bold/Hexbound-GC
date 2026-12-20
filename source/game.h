@@ -39,6 +39,7 @@ bool game_is_host(void);
 bool game_has_save(void);
 void game_set_bot_speed(const char *speed);
 void game_set_paused(bool p);
+void game_set_hold(bool h);       /* (the interface) the bots wait while a menu is open */
 bool game_paused(void);
 int  game_thinking(void);          /* the bot seat thinking now, or -1 */
 void game_set_name(const char *name);

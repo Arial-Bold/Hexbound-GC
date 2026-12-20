@@ -170,7 +170,7 @@ static void relay_save(void) {
 	for (int i = 1; i < n; i++) for (int j = i; j > 0 && rg[idx[j]].updated > rg[idx[j - 1]].updated; j--) { int t = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = t; }
 	for (int i = 0; i < n && i < 60; i++) { if (i) s_cat(&s, ","); s_jstr(&s, rg[idx[i]].key); s_cat(&s, ":"); s_put(&s, rg[idx[i]].json, rg[idx[i]].len); }
 	s_cat(&s, "}");
-	char path[300]; storage_path(path, sizeof path, "hosted_games.json"); storage_write_atomic(path, s.p, s.n); free(s.p);
+	char path[300]; storage_path(path, sizeof path, "hosted_games.json"); storage_write_later(path, s.p, s.n); free(s.p);
 }
 static void relay_load(void) {
 	char path[300]; storage_path(path, sizeof path, "hosted_games.json");

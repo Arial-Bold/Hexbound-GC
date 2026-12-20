@@ -165,8 +165,8 @@ void osk_draw(void) {
 	for (int i = 0; i < n; i++) gfx_text(px + 16, py + 18 + i * 17, lines[i], 13, C_TITLE, 0, PANEL_W - 32);
 	/* the text box */
 	float fy = py + 58, fw = PANEL_W - 32;
-	gfx_rrect_v(px + 16, fy, fw, 36, 3, rgba(11, 15, 18, 255), rgba(18, 24, 28, 255));
-	gfx_outline(px + 16, fy, fw, 36, 3, 1, rgba(215, 225, 240, 153));
+	gfx_rrect_v(px + 16, fy, fw, 36, 3, rgba(10, 8, 7, 255), rgba(22, 19, 17, 255));   /* a dark well, edged in gold */
+	gfx_outline(px + 16, fy, fw, 36, 3, 1, C_GOLD);
 	char shown[132];
 	snprintf(shown, sizeof(shown), "%s", text);
 	float tw = gfx_text_width(shown, 16);

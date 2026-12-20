@@ -55,8 +55,8 @@ static Color seatc(int i) { return hexc(hb_seat_color[(i < 0 ? 0 : i) % 6], 255)
 
 /* text: the game's strings are UTF-8, the font is the Windows-1252 set */
 static const char *plain(const char *s) {
-	static char buf[4][512]; static int bi; char *o = buf[bi++ & 3]; size_t n = 0;
-	for (const unsigned char *p = (const unsigned char *)s; *p && n < 508;) {
+	static char buf[4][2048]; static int bi; char *o = buf[bi++ & 3]; size_t n = 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p && n < sizeof buf[0] - 4;) {
 		if (*p < 0x80) { o[n++] = (char)*p++; continue; }
 		unsigned c = 0; int len = 0;
 		if ((*p & 0xe0) == 0xc0) { c = *p & 31; len = 1; } else if ((*p & 0xf0) == 0xe0) { c = *p & 15; len = 2; } else if ((*p & 0xf8) == 0xf0) { c = *p & 7; len = 3; } else { p++; continue; }
@@ -134,6 +134,8 @@ static struct {
 	bool pointer, pointerOnBoard, hover; float px, py;
 	struct { bool on, moved; float sx, sy, panx, pany, scroll; int area; } touch;
 	bool dragScroll;
+	bool freeScroll;   /* the + Control Pad scrolled the panel's text: the view no longer follows the focus */
+	float pointerAt;   /* when the pointer last moved */
 	char sel[HB_IDLEN], deploySel[HB_IDLEN];
 	struct { int seat, round; int16_t o[4]; } ord;
 	int filter, sort; char q[32];
@@ -184,22 +186,49 @@ static void pHead(const char *s) {
 	}
 	PY += 24;
 }
+static bool pButtonO_(const char *key, const char *label, float x, float w, float h, int row);
+static bool pHeadBack(const char *title) {
+	float y0 = PY, bw = 96, bh = 28;
+	bool hit = pButtonO_("back", "Back", X0() + IW() - bw, bw, bh, (int)y0 + 1);
+	if (D() && vis(y0, bh + 4)) {
+		ttl(title, X0() + OFF(), sy(y0 + 21), 20, COL_TITLE, 0, IW() - bw - 10);
+		gfx_rect_h(X0() + OFF(), sy(y0 + bh + 4), IW(), 1, COL_RULE, rgba(184, 129, 42, 0));
+	}
+	PY = y0 + bh + 10;
+	return hit;
+}
 static void pText(const char *s, float size, Color c) {
-	char lines[24][160]; int n = wrap(s, IW(), size, lines, 24);
+	char lines[40][160]; int n = wrap(s, IW(), size, lines, 40);
 	for (int i = 0; i < n; i++) { if (D() && vis(PY, size + 6)) txt(lines[i], X0() + OFF(), sy(PY + size), size, c, 0, 0); PY += roundf(size * 1.38f); }
 }
 static char banner_text[160]; static Color banner_col; static bool banner_set;
-static void pBanner(const char *s, Color c) {
-	if (!banner_set) { snprintf(banner_text, sizeof banner_text, "%s", s); banner_col = c; banner_set = true; }
-	char lines[6][160]; int n = wrap(s, IW() - 30, 13, lines, 6); float h = 14 + n * 18;
+static bool same_rgb(Color a, Color b) { return a.r == b.r && a.g == b.g && a.b == b.b; }
+/* a banner says what is happening now. Its colour says what kind of news it is: the seat's
+ * colour for a player's turn, green for good news (connected, hosting), bronze for plain
+ * information, and the ember-red bar only for danger. cap, when given, is a short caption
+ * line above the main text (one line, the same height every time) */
+static void pBannerX(const char *cap, const char *s, Color c) {
+	if (!banner_set) { if (cap && *cap) snprintf(banner_text, sizeof banner_text, "%s - %s", cap, s); else snprintf(banner_text, sizeof banner_text, "%s", s); banner_col = c; banner_set = true; }
+	bool danger = same_rgb(c, COL_DANGER), info = same_rgb(c, COL_GOLD);
+	Color accent = info ? rgba(184, 129, 42, 255) : c;
+	float tx = 18, tw0 = IW() - tx - 10;
+	char lines[6][160]; int n = wrap(s, tw0, 13, lines, 3); if (n < 1) n = 1;
+	float hc = cap && *cap ? 17 : 0, h = 12 + hc + n * 18;
 	if (D() && vis(PY, h)) {
-		float x = X0() + OFF(), y = sy(PY);
-		gfx_desc_bar(x, y, IW(), h);
-		gfx_circle(x + 14, y + h / 2, 6, rgba(42, 18, 0, 255)); gfx_circle(x + 14, y + h / 2, 5, c);
-		for (int i = 0; i < n; i++) txt(lines[i], x + 26, y + 20 + i * 18, 13, rgba(255, 244, 220, 255), 0, 0);
+		float x = X0() + OFF(), y = sy(PY), w = IW();
+		if (danger) gfx_desc_bar(x, y, w, h);
+		else {
+			gfx_rect_v(x, y, w, h, rgba(58, 50, 45, 252), rgba(36, 31, 28, 252));
+			gfx_rect(x, y, w, 1, rgba(255, 230, 190, 34));
+			gfx_outline(x, y, w, h, 2, 1, color_alpha(accent, .55f));
+			gfx_rect(x, y, 5, h, accent);   /* the stripe: whose turn it is, or what kind of news */
+		}
+		if (hc) txt(cap, x + tx, y + 17, T_CAP, danger ? rgba(255, 214, 190, 255) : COL_SOFT, 0, tw0);
+		for (int i = 0; i < n; i++) txt(lines[i], x + tx, y + hc + 22 + i * 18, 13, rgba(255, 244, 220, 255), 0, tw0);
 	}
 	PY += h + SP2;
 }
+static void pBanner(const char *s, Color c) { pBannerX(NULL, s, c); }
 static void stat_tiles(float x, float y, float w, float h, int card);
 static void pStats(int card) {
 	if (D() && vis(PY, 40)) stat_tiles(X0() + OFF(), sy(PY), IW(), 40, card);
@@ -223,6 +252,7 @@ static bool pButtonO(const char *key, const char *label, BOpt o) {
 	return !o.disabled && fired(key, NULL);
 }
 static bool pButton(const char *key, const char *label) { BOpt o = {0}; return pButtonO(key, label, o); }
+static bool pButtonO_(const char *key, const char *label, float x, float w, float h, int row) { BOpt o = {0}; o.x = x; o.w = w; o.h = h; o.row = row; return pButtonO(key, label, o); }
 static bool pPrimary(const char *key, const char *label, bool primary) { BOpt o = {0}; o.primary = primary; return pButtonO(key, label, o); }
 /* a row of buttons: returns which one fired, or -1 */
 static int pRow(int n, const char *const *keys, const char *const *labels, const bool *primary, const bool *disabled) {
@@ -244,7 +274,7 @@ static int pSelect(const char *key, const char *label, const char *const *opts, 
 		gfx_frost(x, y, w, h); if (f) gfx_gold_ring(x, y, w, h);
 		float lw = fminf(tw(label, 12) + 6, w * .46f);
 		txt(label, x + 10, y + 20, 12, COL_SOFT, 0, w * .46f);
-		Color ac = disabled ? COL_DIM : f ? COL_TEXT : rgba(201, 210, 238, 140);
+		Color ac = disabled ? COL_DIM : f ? COL_GOLDHI : COL_GOLD;
 		float ax = x + lw + 14, bx = x + w - 10, cy = y + h / 2;
 		gfx_tri(ax, cy, ax + 7, cy - 5.5f, ax + 7, cy + 5.5f, ac);
 		gfx_tri(bx, cy, bx - 7, cy - 5.5f, bx - 7, cy + 5.5f, ac);
@@ -292,7 +322,8 @@ static void pSeatRow(int i, const char *right, bool active) {
 		box(x, y, w, h, COL_DARK, active ? COL_GOLD : rgba(200, 208, 220, 77), 2, active ? 1.5f : 1);
 		gfx_circle(x + 13, y + h / 2, 5, seatc(i));
 		char nm[120]; snprintf(nm, sizeof nm, "%s%s", seatName(S, i), S->seats[i].present && !game_local() && !strcmp(S->seats[i].id, hb.myId) ? " (you)" : "");
-		txt(nm, x + 25, y + 17, T_CAP, COL_TEXT, 0, w - 124);
+		float rw = right && *right ? tw(right, T_CAP) + 12 : 0;
+		txt(nm, x + 25, y + 17, T_CAP, COL_TEXT, 0, w - 25 - 9 - rw);
 		if (right && *right) txt(right, x + w - 9, y + 17, T_CAP, COL_SOFT, 2, 0);
 	}
 	PY += h + 4;
@@ -304,13 +335,17 @@ static void die_icon(float x, float y, int f) {
 }
 static void pDice(void) {
 	if (!S || !S->has_roll || !S->roll.present) return;
-	char h[200]; snprintf(h, sizeof h, "Last roll - %s", S->roll.t); pHead(h);
+	pHead("Last roll");
+	if (S->roll.t[0]) { if (D() && vis(PY, 16)) txt(S->roll.t, X0() + OFF(), sy(PY + 12), T_CAP, COL_SOFT, 0, IW()); PY += 18; }
 	for (int i = 0; i < S->roll.nrows; i++) {
 		const RollRow *r = &S->roll.rows[i];
-		float hh = 26 + (r->a.n > 0 || r->d.n > 0 ? 20 : 0);
+		bool dice = r->a.n > 0 || r->d.n > 0 || r->blink;
+		float hh = 26 + (dice ? 20 : 0);
 		if (D() && vis(PY, hh)) {
-			float x0 = X0() + OFF(), w = IW(); box(x0, sy(PY), w, hh, COL_DARK, rgba(200, 208, 220, 77), 2, 1);
-			txt(r->l, x0 + 8, sy(PY) + 17, T_CAP, COL_TEXT, 0, w - 128); txt(r->res, x0 + w - 8, sy(PY) + 17, T_CAP, COL_GOLD, 2, 104);
+			float x0 = X0() + OFF(), w = IW(); box(x0, sy(PY), w, hh, COL_DARK, rgba(184, 129, 42, 90), 2, 1);
+			float rw = tw(r->res, T_CAP);
+			if (dice) { txt(r->l, x0 + 8, sy(PY) + 17, T_CAP, COL_TEXT, 0, w - 16); txt(r->res, x0 + w - 8, sy(PY) + 37, T_CAP, COL_GOLD, 2, 0); }
+			else { txt(r->l, x0 + 8, sy(PY) + 17, T_CAP, COL_TEXT, 0, w - 24 - rw); txt(r->res, x0 + w - 8, sy(PY) + 17, T_CAP, COL_GOLD, 2, 0); }
 			float x = x0 + 8, y = sy(PY) + 23;
 			for (int k = 0; k < r->a.n; k++) { die_icon(x, y, r->a.f[k]); x += 19; }
 			if (r->a.n) x += 9;
@@ -328,9 +363,10 @@ static void pLog(int n) {
 
 /* ------------------------------------------------------------ helpers on the game */
 static bool ctl(int seat) { return game_ctl(seat); }
+static int local_humans(void) { int n = 0; if (S) for (int i = 0; i < S->n; i++) if (game_ctl(i) && !isBot(S, i)) n++; return n; }
 static int unit_idx(const char *id) { return id && id[0] && S ? unit_by_id(S, id) : -1; }
 static void post(GameAction *a) { game_post(a); }
-static void goScreen(int s) { vs.screen = s; vs.scroll = 0; vs.focusKey[0] = 0; vs.focus = F_PANEL; vs.drawerOpen = true; }
+static void goScreen(int s) { vs.screen = s; vs.scroll = 0; vs.focusKey[0] = 0; vs.focus = F_PANEL; vs.drawerOpen = true; vs.freeScroll = false; }
 static bool panelOpenScreen(void) { return !S || vs.screen != SCR_GAME; }
 static void setFocus(int f) { bool drawer = f == F_PANEL; if (vs.focus == f && (L.dock || vs.drawerOpen == drawer)) return; vs.focus = f; if (!L.dock) vs.drawerOpen = drawer; }
 static float boardRight(void) { return L.dock || vs.drawerOpen ? L.BW : L.SW - L.SX - GAP; }
@@ -377,9 +413,7 @@ static void screenMenu(void) {
 /* a new game on this GameCube: the form, then Start */
 static void screenNewGame(void) {
 	PY = SP2;
-	BOpt bo = {0};
-	if (pButtonO("back", "Back", bo)) goScreen(SCR_MENU);
-	pHead("New game");
+	if (pHeadBack("New game")) goScreen(SCR_MENU);
 	char nm[64]; snprintf(nm, sizeof nm, "Your name: %s", game_name()[0] ? game_name() : "Player 1");
 	if (pButton("name", nm)) { vs.ime = IME_NAME; osk_open("Your name", game_name(), 20, 0); }
 	{ const char *o[5] = {"2 players", "3 players", "4 players", "5 players", "6 players"}; int v = pSelect("offN", "Players", o, 5, vs.off.n - 2, false); if (v >= 0) vs.off.n = v + 2; }
@@ -403,10 +437,8 @@ static void screenNewGame(void) {
 static void screenOnline(void) {
 	NetInfo ni; onl_info(&ni);
 	PY = SP2;
-	BOpt bo = {0};
-	if (pButtonO("back", "Back", bo)) goScreen(SCR_MENU);
-	pHead("Play online");
-	char nm[64]; snprintf(nm, sizeof nm, "Your name: %s", game_name()[0] ? game_name() : "choose one");
+	if (pHeadBack("Play online")) goScreen(SCR_MENU);
+	char nm[64]; snprintf(nm, sizeof nm, "Your name: %s", game_name()[0] ? game_name() : "Player 1");
 	if (pButton("name", nm)) { vs.ime = IME_NAME; osk_open("Your name", game_name(), 20, 0); }
 	if (ni.mode == NETM_OFF || !ni.open) {
 		if (ni.mode == NETM_CLIENT) { char b[120]; snprintf(b, sizeof b, "Connecting to %s...", ni.addr); pBanner(b, COL_GOLD); }
@@ -471,16 +503,16 @@ static void pFilters(bool draft) {
 	if (pButton("q", b)) { vs.ime = IME_SEARCH; osk_open("Search characters", vs.q, 24, 0); }
 }
 static void screenRoster(void) {
-	PY = 10;
-	if (pButton("back", "Back")) goScreen(S ? SCR_GAME : SCR_MENU);
-	char h[48]; snprintf(h, sizeof h, "%d characters", HB_NCARDS); pHead(h);
+	PY = SP2;
+	char h[48]; snprintf(h, sizeof h, "%d characters", HB_NCARDS);
+	if (pHeadBack(h)) goScreen(S ? SCR_GAME : SCR_MENU);
 	pFilters(false);
 	static int list[HB_NCARDS]; int n = sorted_cards(list, -1);
 	for (int i = 0; i < n; i++) { char k[24]; snprintf(k, sizeof k, "c%s", hb_cards[list[i]].id); COpt o = { .owner = -1 }; if (pCard(k, list[i], o)) vs.detail = list[i]; }
 }
 static void screenRules(void) {
-	PY = 10;
-	if (pButton("back", "Back")) goScreen(S ? SCR_GAME : SCR_MENU);
+	PY = SP2;
+	if (pHeadBack("How to play")) goScreen(S ? SCR_GAME : SCR_MENU);
 	static const char *R_[][2] = {
 		{"Build", "The host shapes the battlefield and marks start zones. Trees and walls block movement and sight. Water ends movement; lava ends it and burns. Sand and snow cost 1 extra move, swamp 2; roads cost half. Ice gives -1 defense, castle stone +1 defense, power shards +1 attack."},
 		{"Structures", "Ruins give +1 defense, a tower gives +1 range, a shrine heals a wound at the end of each turn, and a bridge lets figures cross water."},
@@ -490,7 +522,7 @@ static void screenRules(void) {
 		{"Moving", "Each space costs 1, plus 1 per level climbed. A figure can climb a ledge up to its Height. Dropping its Height or more is a fall. Leaving an adjacent enemy gives it a 1-die attack."},
 		{"Combat", "Dice show 3 skulls, 2 shields, 1 blank. Attacker counts skulls, defender counts shields; each extra skull is a wound. Standing higher gives +1 die."},
 		{"Winning", "Be the last army standing (a 40-round limit decides by surviving points)."},
-		{"Controls", "The Control Stick moves the pointer and A clicks: select, move and attack on the board, or choose in the panel. Hold A and move to drag the board or scroll the panel. B cancels, X ends your turn (lowers terrain in the editor), Y shows the card of the figure under the pointer (anywhere else it opens the panel), Z jumps to your next figure. Hold L to zoom out and R to zoom in (press harder to zoom faster); the C-Stick turns and tilts the battlefield. The + Control Pad steps the cursor hex by hex. START opens the menu."},
+		{"Controls", "The Control Stick moves the pointer and A clicks: select, move and attack on the board, or choose in the panel. Hold A and move to drag the board or scroll the panel, or push the pointer against the panel's top or bottom edge. B cancels, X ends your turn (lowers terrain in the editor), Y shows the card of the figure under the pointer (anywhere else it opens the panel), Z jumps to your next figure. Hold L to zoom out and R to zoom in (press harder to zoom faster). In a game the C-Stick turns and tilts the battlefield; on the menus it scrolls. The + Control Pad steps the cursor hex by hex, or moves through the panel and scrolls its text. START opens the menu."},
 	};
 	for (unsigned i = 0; i < sizeof R_ / sizeof R_[0]; i++) { pHead(R_[i][0]); pText(R_[i][1], 12, COL_TEXT); }
 }
@@ -565,7 +597,10 @@ static void screenGame(void) {
 			static const char *rk[2] = {"autoDep", "ready"}, *rl[2] = {"Auto-deploy", "Ready"}; bool pr[2] = {false, true};
 			int r = pRow(2, rk, rl, pr, NULL);
 			if (r == 0) { GameAction a = { .type = GA_AUTODEPLOY, .seat = seat }; post(&a); }
-			if (r == 1) { vs.deploySel[0] = 0; GameAction a = { .type = GA_READY, .seat = seat, .a = 1 }; post(&a); }
+			if (r == 1) {
+				vs.deploySel[0] = 0; GameAction a = { .type = GA_READY, .seat = seat, .a = 1 }; post(&a);
+				if (un > 0) { char m[80]; if (un == 1) snprintf(m, sizeof m, "1 figure was placed for you."); else snprintf(m, sizeof m, "%d figures were placed for you.", un); toast(m); }
+			}
 			char h[40]; snprintf(h, sizeof h, "To place - %d", un); pHead(h);
 			int16_t cards[64]; int nc = 0;
 			for (int i = 0; i < S->nunits; i++) { const Unit *u = &S->units[i]; if (u->o != seat || u->k != HNONE) continue; bool d = false; for (int j = 0; j < nc; j++) if (cards[j] == u->card) d = true; if (!d && nc < 64) cards[nc++] = u->card; }
@@ -596,10 +631,12 @@ static void screenGame(void) {
 		} else if (S->has_pend && S->pend.present) {
 			int roller = pendRoller(S);
 			if (S->pend.kind == 0) pBanner("Parting strikes!", COL_DANGER);
-			else { char b[200]; int ai = unit_by_id(S, S->pend.by), ti = unit_by_id(S, S->pend.list[S->pend.i]);
-				snprintf(b, sizeof b, "%s attacks %s: %d vs %d dice", hb_cards[S->units[ai].card].n, hb_cards[S->units[ti].card].n, S->pend.A, S->pend.D); pBanner(b, seatc(S->units[ai].o)); }
+			else { char b[200], c[64]; int ai = unit_by_id(S, S->pend.by), ti = unit_by_id(S, S->pend.list[S->pend.i]);
+				snprintf(c, sizeof c, "Attack - %d vs %d dice", S->pend.A, S->pend.D);
+				snprintf(b, sizeof b, "%s attacks %s", hb_cards[S->units[ai].card].n, hb_cards[S->units[ti].card].n); pBannerX(c, b, seatc(S->units[ai].o)); }
 			if (roller >= 0 && ctl(roller)) {
-				char b[120]; snprintf(b, sizeof b, "%s: roll the %s dice (A)", seatName(S, roller), S->pend.kind == 0 ? "strike" : S->pend.step == 0 ? "attack" : "defense");
+				if (local_humans() > 1) { char w[120]; snprintf(w, sizeof w, "%s rolls.", seatName(S, roller)); pText(w, T_CAP, COL_SOFT); }
+				const char *b = S->pend.kind == 0 ? "Roll strike dice" : S->pend.step == 0 ? "Roll attack dice" : "Roll defense dice";
 				if (pPrimary("roll", b, true)) { GameAction a = { .type = GA_PEND }; post(&a); }
 			} else { char b[120]; snprintf(b, sizeof b, "Waiting for %s to roll.", seatName(S, roller)); pText(b, 12, COL_SOFT); }
 		} else if (t->stage == ST_INIT && t->init.present) {
@@ -608,7 +645,7 @@ static void screenGame(void) {
 				int sseat = t->init.group[i];
 				char r[16]; if (t->init.has_cur[sseat]) snprintf(r, sizeof r, "%d", t->init.cur[sseat]); else snprintf(r, sizeof r, "...");
 				pSeatRow(sseat, r, false);
-				if (!t->init.has_cur[sseat] && ctl(sseat)) { char k[16], lab[120]; snprintf(k, sizeof k, "ini%d", sseat); snprintf(lab, sizeof lab, "%s: roll the d20", seatName(S, sseat)); if (pPrimary(k, lab, true)) { GameAction a = { .type = GA_INIT, .seat = sseat }; post(&a); } }
+				if (!t->init.has_cur[sseat] && ctl(sseat)) { char k[16], lab[120]; snprintf(k, sizeof k, "ini%d", sseat); snprintf(lab, sizeof lab, "Roll the d20"); if (pPrimary(k, lab, true)) { GameAction a = { .type = GA_INIT, .seat = sseat }; post(&a); } }
 			}
 		} else if (classic(S) && t->stage == ST_ORDERS) {
 			char b[80]; snprintf(b, sizeof b, "Round %d - Place order markers", t->round); pBanner(b, COL_GOLD);
@@ -633,13 +670,13 @@ static void screenGame(void) {
 			for (int i = 0; i < na; i++) pSeatRow(alive[i], t->has_orders[alive[i]] ? "placed" : "placing...", false);
 		} else {
 			bool me = ctl(t->seat);
-			char b[200];
-			if (classic(S) && t->card >= 0) snprintf(b, sizeof b, "Round %d - Order %d - %s - %s", t->round, t->marker, me ? (game_local() ? seatName(S, t->seat) : "Your turn") : seatName(S, t->seat), hb_cards[t->card].n);
-			else snprintf(b, sizeof b, "Round %d - %s", t->round, me ? "Your turn" : seatName(S, t->seat));
-			pBanner(b, seatc(t->seat));
+			char b[200], c[200]; const char *who = me ? (game_local() && local_humans() > 1 ? seatName(S, t->seat) : "Your turn") : seatName(S, t->seat);
+			if (classic(S) && t->card >= 0) { snprintf(c, sizeof c, "Round %d - Order %d - %s", t->round, t->marker, who); snprintf(b, sizeof b, "%s", hb_cards[t->card].n); }
+			else { snprintf(c, sizeof c, "Round %d", t->round); snprintf(b, sizeof b, "%s", t->card >= 0 ? hb_cards[t->card].n : who); if (t->card >= 0) snprintf(c, sizeof c, "Round %d - %s", t->round, who); }
+			pBannerX(c, b, seatc(t->seat));
 			if (t->card >= 0) pStats(t->card);
 			if (me) {
-				pText(t->attacking ? "Attacking: pick a figure, then a red-ringed target." : "Move figures (blue hexes), then attack. Attacking ends movement.", 12, COL_SOFT);
+				pText(t->attacking ? "Attacking: pick a figure, then a red-ringed target." : "Move figures (gold-ringed hexes), then attack. Attacking ends movement.", 12, COL_SOFT);
 				int16_t cards[64]; int nc = 0;
 				if (classic(S)) { if (t->card >= 0) cards[nc++] = (int16_t)t->card; }
 				else nc = cardsAlive(S, t->seat, cards);
@@ -661,16 +698,21 @@ static void screenGame(void) {
 			if (classic(S)) {
 				for (int i = 0; i < HB_MAXP; i++) if (t->has_orders[i] && ctl(i)) {
 					char h[120]; snprintf(h, sizeof h, "%s's markers", seatName(S, i)); pHead(h);
-					char line[400]; size_t l = 0; static const char *mn[4] = {"1", "2", "3", "X"};
+					static const char *mn[4] = {"1", "2", "3", "X"};
 					for (int m = 0; m < 4; m++) {
 						bool used = false; if (m < 3) for (int x = 0; x <= t->idx && x < t->norder; x++) if (t->order[x].i == i && t->order[x].m == m + 1) used = true;
-						l += (size_t)snprintf(line + l, l < sizeof line ? sizeof line - l : 0, "%s%s: %s%s", m ? "   " : "", mn[m], t->orders[i][m] >= 0 ? hb_cards[t->orders[i][m]].n : "?", used ? " (used)" : "");
+						const char *nm = t->orders[i][m] >= 0 ? hb_cards[t->orders[i][m]].n : "?";
+						if (D() && vis(PY, 18)) {
+							float x = X0() + OFF(), w = IW(), y = sy(PY);
+							txt(mn[m], x + 4, y + 13, T_CAP, used ? COL_DIM : COL_GOLD, 0, 0);
+							txt(nm, x + 22, y + 13, T_CAP, used ? COL_DIM : COL_TEXT, 0, w - 22 - (m == 3 ? tw("decoy", T_CAP) : used ? tw("used", T_CAP) : 0) - 14);
+							if (used || m == 3) txt(m == 3 ? "decoy" : "used", x + w - 4, y + 13, T_CAP, COL_DIM, 2, 0);
+						}
+						PY += 18;
 					}
-					pText(line, 12, COL_TEXT);
 				}
 			}
 		}
-		pDice();
 		pHead("Armies");
 		for (int i = 0; i < S->n; i++) {
 			int alive = 0, all = 0; for (int u = 0; u < S->nunits; u++) if (S->units[u].o == i) { all++; if (S->units[u].hp > 0) alive++; }
@@ -694,6 +736,7 @@ static void screenGame(void) {
 			}
 		}
 	}
+	if (ph == PH_BATTLE || ph == PH_OVER) pDice();
 	if (ph != PH_DRAFT) pLog(ph == PH_OVER ? 12 : 6);
 	PY += 6;
 	static const char *rk[2] = {"rules", "leave"}, *rl[2] = {"Rules", "Leave game"};
@@ -856,7 +899,8 @@ static void draw_detail(int cid) {
 	float by = y + 10, bh = 34;
 	gfx_rect_v(x + 3, by, w - 6, bh, rgba(196, 40, 26, 255), rgba(110, 14, 12, 255));
 	gfx_rect(x + 3, by, w - 6, 1, rgba(255, 160, 110, 200)); gfx_rect(x + 3, by + bh - 1, w - 6, 1, rgba(42, 18, 0, 255));
-	ttl(c->n, x + 76, by + 26, 26, rgba(255, 244, 220, 255), 0, w - 160);
+	{ float room = w - 76 - 64, s = 26, nw = ttw(c->n, 26); if (nw > room) s = fmaxf(17, floorf(26 * room / nw));
+	  ttl(c->n, x + 76, by + 17 + s * .36f, s, rgba(255, 244, 220, 255), 0, room); }
 	/* portrait in a gold ring, overlapping the banner */
 	gfx_circle(x + 40, by + 26, 31, rgba(42, 18, 0, 255)); gfx_circle(x + 40, by + 26, 29, rgba(231, 176, 74, 255));
 	portrait(x + 40, by + 26, 26, cid, -1);
@@ -867,9 +911,14 @@ static void draw_detail(int cid) {
 	gfx_text(mx, my + 11, "PTS", 8, rgba(42, 18, 0, 255), 1, 0);
 	/* kind and life */
 	char sub[160]; snprintf(sub, sizeof sub, "%s - %s", c->t, c->kind == 0 ? "Hero" : c->kind == 1 ? "Squad" : "Base"); if (c->f > 1) { size_t l = strlen(sub); snprintf(sub + l, sizeof sub - l, " of %d", c->f); }
-	txt(sub, x + 76, by + bh + 16, T_CAP, COL_SOFT, 0, w - 200);
 	char life[24]; snprintf(life, sizeof life, "LIFE %d", c->hp);
 	float lw = ttw(life, 18) + 22, lx = x + w - 14 - lw;
+	{ /* the title and kind; smaller, then the title alone, when that's too long */
+		float room = lx - 8 - (x + 76), s = T_CAP;
+		if (tw(sub, s) > room) s = 11;
+		if (tw(sub, s) > room) snprintf(sub, sizeof sub, "%s", c->t);
+		txt(sub, x + 76, by + bh + 16, s, COL_SOFT, 0, room);
+	}
 	gfx_rrect_v(lx, by + bh + 4, lw, 20, 10, rgba(196, 40, 26, 255), rgba(110, 14, 12, 255));
 	ttl(life, lx + lw / 2, by + bh + 21, 18, rgba(255, 244, 220, 255), 1, 0);
 	/* stats */
@@ -962,13 +1011,19 @@ static void draw_hud(void) {
 		const char *tn = "?"; for (int i = 0; i < 12; i++) if (ng && hb_terr[i].key[0] == g[ng - 1]) tn = hb_terr[i].name;
 		char l1[160], l0[160]; snprintf(l1, sizeof l1, "%s%s, height %d", strchr(col, 't') ? "Tree on " : "", tn, ng);
 		const char *st = structAt(S, vs.cur); if (st) { size_t l = strlen(l1); snprintf(l1 + l, sizeof l1 - l, ", %s", st); }
-		int u = unitAt(S, vs.cur);
-		if (u >= 0) snprintf(l0, sizeof l0, "%s (%s)  HP %d/%d", hb_cards[S->units[u].card].n, seatName(S, S->units[u].o), (int)S->units[u].hp, hb_cards[S->units[u].card].hp);
-		float w = fminf(fmaxf(tw(l1, 12), u >= 0 ? tw(l0, 12) : 0) + 22, right - L.LX - 8), h = 10 + (u >= 0 ? 2 : 1) * 17, by = L.CH - h;
+		int u = unitAt(S, vs.cur); char hp[24] = "";
+		if (u >= 0) { snprintf(l0, sizeof l0, "%s", hb_cards[S->units[u].card].n); snprintf(hp, sizeof hp, "HP %d/%d", (int)S->units[u].hp, hb_cards[S->units[u].card].hp); }
+		float w0 = u >= 0 ? 16 + tw(l0, 12) + 10 + tw(hp, 12) : 0;
+		float w = roundf(fminf(fmaxf(tw(l1, 12), w0) + 22, right - L.LX - 8)), h = 10 + (u >= 0 ? 2 : 1) * 17, by = L.CH - h;
 		box(L.LX, by, w, h, rgba(16, 13, 11, 232), rgba(122, 90, 36, 255), 4, 1);
 		int li = 0;
-		if (u >= 0) txt(l0, L.LX + 10, by + 21 + 17 * li++, 12, seatc(S->units[u].o), 0, w - 20);
-		txt(l1, L.LX + 10, by + 21 + 17 * li, 12, COL_TEXT, 0, w - 20);
+		if (u >= 0) {
+			float y0 = by + 21;
+			gfx_circle(L.LX + 14, y0 - 4, 4.5f, seatc(S->units[u].o));
+			txt(hp, L.LX + w - 10, y0, 12, COL_GOLD, 2, 0);
+			txt(l0, L.LX + 24, y0, 12, COL_TEXT, 0, w - 34 - tw(hp, 12) - 8); li++;
+		}
+		txt(l1, L.LX + 10, by + 21 + 17 * li, 12, COL_SOFT, 0, w - 20);
 	}
 	if (closed) {
 		float tx = L.SW - L.SX - GAP - 30, ty = (L.CT + L.CH) / 2 - 40;
@@ -1005,19 +1060,31 @@ static bool overPanel(float x, float y) { float px = panelX(); return y >= L.PY 
 static bool overTab(float x, float y) { if (!S || L.dock || vs.drawerOpen) return false; float tx = L.SW - L.SX - GAP - 30 - 6, ty = (L.CT + L.CH) / 2 - 40 - 6; return x >= tx && x <= tx + 38 && y >= ty && y <= ty + 92; }
 static void activate(Item *it, int dir) { if (!it || (it->disabled && !it->sel)) { audio_sfx("deny", 0, 0); return; } audio_sfx("click", 0, 0); snprintf(act_key, sizeof act_key, "%s", it->key); act_dir = dir; act_pending = true; }
 static Item *focused(void) { for (int i = 0; i < nitems; i++) if (!strcmp(items[i].key, vs.focusKey)) return &items[i]; return NULL; }
+#define SCROLL_STEP 48
+static bool panel_scroll_step(int d) {
+	float mx = fmaxf(0, vs.contentH - L.VH), ns = fmaxf(0, fminf(mx, vs.scroll + d * SCROLL_STEP));
+	if (fabsf(ns - vs.scroll) < .5f) return false;
+	vs.scroll = ns; vs.freeScroll = true; return true;
+}
 static void panelMove(int d) {
 	int idx[MAXITEMS], n = 0; for (int i = 0; i < nitems; i++) if (!items[i].disabled || items[i].sel) idx[n++] = i;
-	if (!n) return;
-	int fi = -1; for (int i = 0; i < n; i++) if (!strcmp(items[idx[i]].key, vs.focusKey)) fi = i;
+	if (!n) { panel_scroll_step(d); return; }
+	int fi = -1, from; for (int i = 0; i < n; i++) if (!strcmp(items[idx[i]].key, vs.focusKey)) fi = i;
+	from = fi;
 	if (fi < 0) fi = 0;
 	else {
 		Item *cur = &items[idx[fi]];
 		if (cur->row) { int j = fi; while (j >= 0 && j < n && items[idx[j]].row == cur->row) j += d; fi = j < 0 ? 0 : j >= n ? n - 1 : j; }
 		else { fi += d; if (fi < 0) fi = 0; if (fi >= n) fi = n - 1; }
 	}
-	if (strcmp(vs.focusKey, items[idx[fi]].key)) audio_sfx("hover", 0, 0);
-	snprintf(vs.focusKey, sizeof vs.focusKey, "%s", items[idx[fi]].key);
+	Item *to = &items[idx[fi]];
+	bool far = d > 0 ? to->y + to->h - (vs.scroll + L.VH) > SCROLL_STEP : vs.scroll - to->y > SCROLL_STEP;
+	if (fi == from || far) { if (panel_scroll_step(d) || fi == from) return; }   /* at the end: stay put */
+	if (strcmp(vs.focusKey, to->key)) audio_sfx("hover", 0, 0);
+	snprintf(vs.focusKey, sizeof vs.focusKey, "%s", to->key);
+	vs.freeScroll = false;
 }
+static bool item_shown(const Item *it) { return it->y + it->h > vs.scroll + 2 && it->y < vs.scroll + L.VH - 2; }
 static void panelSide(int d) {
 	Item *it = focused(); if (!it) return;
 	if (it->sel) { activate(it, d); return; }
@@ -1060,10 +1127,15 @@ static void zoom_update(const GameInput *in) {
 	if (z < 1) { z = 1; if (zoom_vel < 0) zoom_vel = 0; }
 	if (z > 3.2f) { z = 3.2f; if (zoom_vel > 0) zoom_vel = 0; }
 	float k = z / c->zoom; c->zoom = z;
-	/* keep what is at the centre in the centre; as it comes back out to the widest, re-centre */
+	/* keep what is at the centre in the centre (ui_update then keeps the hex being looked at,
+	 * the cursor's or the pointer's, where it is) */
 	c->panx *= k; c->pany *= k;
-	if (zoom_vel < 0) { float e = fmaxf(0, fminf(1, (1.25f - z) / .25f)); c->panx *= 1 - e * .25f; c->pany *= 1 - e * .25f; }
-	if (z <= 1.0001f) c->panx = c->pany = 0;
+}
+/* as the zoom comes back out to the widest, the board re-centres */
+static void zoom_recentre(void) {
+	BoardCam *c = board_cam();
+	if (zoom_vel < 0) { float e = fmaxf(0, fminf(1, (1.25f - c->zoom) / .25f)); c->panx *= 1 - e * .25f; c->pany *= 1 - e * .25f; }
+	if (c->zoom <= 1.0001f) c->panx = c->pany = 0;
 }
 /* the figures Z steps through: on your turn, the active card's; otherwise the figures of the
  * armies you play (all of them when you only watch), in a stable order */
@@ -1094,7 +1166,7 @@ static void handle_input(void) {
 	u32 b = in.buttons, pressed = b & ~vs.prevButtons, released = vs.prevButtons & ~b; vs.prevButtons = b;
 	if (vs.ime || vs.settings) { vs.touch.on = false; return; }
 	vs.px = in.px; vs.py = in.py;
-	if (in.pmoved) vs.pointer = true;
+	if (in.pmoved) { vs.pointer = true; vs.pointerAt = NOW; }
 	if (pressed & (PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT)) vs.pointer = false;
 	if (vs.pointer) pointer_hover();
 	if (vs.menuOpen) {
@@ -1121,9 +1193,9 @@ static void handle_input(void) {
 	/* Z: the cursor jumps to the next figure (as Advance Wars' L and Wargroove's L/R) */
 	if ((pressed & PAD_TRIGGER_Z) && S) jump_next();
 	zoom_update(&in);
-	bool onPanel = vs.pointer ? overPanel(vs.px, vs.py) : vs.focus == F_PANEL;
-	if (onPanel && abs(in.ry) > 18) { float mx = fmaxf(0, vs.contentH - L.VH); vs.dragScroll = true; vs.scroll = fmaxf(0, fminf(mx, vs.scroll - in.ry / 80.f * 9)); }
-	else if (S && !onPanel) {
+	bool onPanel = vs.pointer ? overPanel(vs.px, vs.py) : vs.focus == F_PANEL, inGame = S && vs.screen == SCR_GAME;
+	if (!inGame && abs(in.ry) > 18) { float mx = fmaxf(0, vs.contentH - L.VH); vs.dragScroll = true; vs.scroll = fmaxf(0, fminf(mx, vs.scroll - in.ry / 80.f * 9)); }
+	else if (inGame) {
 		/* the C-Stick turns and tilts smoothly: the further it's pushed, the faster
 		 * (up to 75 degrees a second turning, 40 tilting), with a dead zone at rest */
 		float ax = abs(in.rx) > 16 ? (in.rx - (in.rx > 0 ? 16 : -16)) / 64.f : 0, ay = abs(in.ry) > 16 ? (in.ry - (in.ry > 0 ? 16 : -16)) / 64.f : 0;
@@ -1132,6 +1204,16 @@ static void handle_input(void) {
 		vs.pitchT = fmaxf(22, fminf(88, vs.pitchT - ay * fabsf(ay) * 40 * cam_dt));
 	}
 	if (abs(in.ry) <= 18 && !vs.touch.on) vs.dragScroll = false;
+	/* the pointer pushed against the panel's top or bottom edge scrolls it */
+	if (vs.pointer && !vs.touch.on && (L.dock || vs.drawer > .5f)) {
+		float px0 = panelX(), top = L.PY + 24, bot = L.PY + L.PH - 24, mx = fmaxf(0, vs.contentH - L.VH);
+		if (vs.px >= px0 && vs.px <= px0 + L.PW) {
+			float v = 0;
+			if (vs.py <= top && in.ly > 20) v = -(in.ly - 20) / 60.f * 9;
+			if (vs.py >= bot && in.ly < -20) v = -(in.ly + 20) / 60.f * 9;
+			if (v != 0) { vs.dragScroll = true; vs.scroll = fmaxf(0, fminf(mx, vs.scroll + v)); }
+		}
+	}
 	/* the pointer pushed against the edge of the board pans it */
 	if (vs.pointer && S && !onPanel && !vs.touch.on) {
 		float k = 7 / 80.f, px = 0, py = 0;
@@ -1170,7 +1252,7 @@ static void handle_input(void) {
 	}
 	if (vs.focus == F_PANEL && (L.dock || vs.drawerOpen)) {
 		if (up) panelMove(-1); if (down) panelMove(1); if (left) panelSide(-1); if (right) panelSide(1);
-		if (!vs.pointer && (pressed & PAD_BUTTON_A)) { Item *it = focused(); if (it) activate(it, 0); }
+		if (!vs.pointer && (pressed & PAD_BUTTON_A)) { Item *it = focused(); if (it && (!vs.freeScroll || item_shown(it))) { vs.freeScroll = false; activate(it, 0); } }
 		if ((pressed & PAD_BUTTON_B) && S && !panelOpenScreen()) setFocus(F_BOARD);
 		else if ((pressed & PAD_BUTTON_B) && vs.screen != SCR_MENU && vs.screen != SCR_GAME) goScreen(S ? SCR_GAME : SCR_MENU);
 	} else if (S) {
@@ -1282,21 +1364,65 @@ void ui_update(float now) {
 			if (S->phase == PH_BATTLE && S->turn.stage == ST_PLAY && ctl(S->turn.seat) && S->turn.card >= 0)
 				for (int i = 0; i < S->nunits; i++) { const Unit *u = &S->units[i]; if (u->card == S->turn.card && u->o == S->turn.seat && u->hp > 0 && u->k != HNONE) { vs.cur = u->k; snprintf(vs.sel, sizeof vs.sel, "%s", u->id); board_focus(u->k); break; } }
 		} else { if (vs.screen == SCR_GAME) vs.screen = SCR_MENU; setFocus(F_PANEL); }
+		vs.freeScroll = false;
 	}
+	/* in a game on this GameCube the bots wait while the START menu, Settings, the keyboard,
+	 * the rules or the characters are open (the Pause button still stops them for good) */
+	game_set_hold(S && game_local() && (vs.menuOpen || vs.settings || vs.ime || settings_is_open() || vs.screen != SCR_GAME));
 	if (panelOpenScreen() && !L.dock && !vs.drawerOpen) vs.drawerOpen = true;
 	float target = L.dock ? 1 : (vs.drawerOpen ? 1 : 0);
 	if (vs.drawer != target) { vs.drawer += (target - vs.drawer) * .35f; if (fabsf(target - vs.drawer) < .01f) vs.drawer = target; }
-	/* the camera eases to where L, R and the C-Stick asked */
+	/* the camera eases to where L, R and the C-Stick asked. It turns, tilts and zooms about the
+	 * hex being looked at (the cursor's, or the one under the pointer) when that is on the
+	 * picture, so a figure Z jumped to stays put instead of swinging away round the board's
+	 * centre; the pan makes up the difference */
 	BoardCam *c = board_cam();
+	static float last_yaw = 1e9f, last_pitch, last_zoom;
+	HKey pv = HNONE; float psx = 0, psy = 0;
+	if (S && vs.screen == SCR_GAME && (vs.focus == F_BOARD || vs.pointerOnBoard) && vs.cur != HNONE && board_project(vs.cur, 0, &psx, &psy) &&
+	    psx > L.LX && psx < boardRight() && psy > L.CT && psy < L.CH) pv = vs.cur;
 	c->yaw += (vs.yawT - c->yaw) * .25f; c->pitch += (vs.pitchT - c->pitch) * .25f;
+	bool moved = last_yaw < 1e8f && (fabsf(c->yaw - last_yaw) > 1e-4f || fabsf(c->pitch - last_pitch) > 1e-4f || fabsf(c->zoom - last_zoom) > 1e-5f);
+	if (moved && pv != HNONE) {
+		board_cam_update();
+		float nx, ny; if (board_project(pv, 0, &nx, &ny)) { c->panx -= nx - psx; c->pany -= ny - psy; }
+	}
+	if (moved) zoom_recentre();
+	last_yaw = c->yaw; last_pitch = c->pitch; last_zoom = c->zoom;
+	/* the pan never takes the board right off the picture (pushing the pointer against the
+	 * edge for long could): at least a quarter of the view stays covered */
+	{
+		float W = boardRight() - L.LX, Hh = L.CH - L.CT, kx = (.5f * c->zoom + .25f) * W, ky = (.5f * c->zoom + .25f) * Hh;
+		c->panx = fmaxf(-kx, fminf(kx, c->panx)); c->pany = fmaxf(-ky, fminf(ky, c->pany));
+	}
 	/* the panel: lay out, run the chosen control, find the focus and scroll */
+	static int anc_screen = -1; static char anc_phase[64];
+	char ak[32] = ""; float ay = 0;
+	if (anc_screen == vs.screen && !strcmp(anc_phase, vs.phaseKey)) {
+		/* (a pointer left resting on the panel for a while isn't aiming at anything) */
+		Item *a = vs.pointer ? (overPanel(vs.px, vs.py) && NOW - vs.pointerAt < 2500 ? item_at(vs.px, vs.py) : NULL) : vs.focus == F_PANEL ? focused() : NULL;
+		if (a) { snprintf(ak, sizeof ak, "%s", a->key); ay = a->y; }
+	}
+	anc_screen = vs.screen; snprintf(anc_phase, sizeof anc_phase, "%s", vs.phaseKey);
 	build_panel(P_LAYOUT);
 	if (act_pending) { build_panel(P_ACT); act_pending = false; build_panel(P_LAYOUT); }
+	if (ak[0]) for (int i = 0; i < nitems; i++) if (!strcmp(items[i].key, ak)) { if (fabsf(items[i].y - ay) > .5f) vs.scroll += items[i].y - ay; break; }
 	float maxScroll = fmaxf(0, vs.contentH - L.VH);
 	Item *f = focused();
 	if (!f) { for (int i = 0; i < nitems; i++) if (items[i].pref && !items[i].disabled) { f = &items[i]; break; } if (!f) for (int i = 0; i < nitems; i++) if (!items[i].disabled) { f = &items[i]; break; } if (f) snprintf(vs.focusKey, sizeof vs.focusKey, "%s", f->key); }
 	float ns = fminf(fmaxf(vs.scroll, 0), maxScroll);
-	if (f && vs.focus == F_PANEL && !vs.dragScroll && !vs.pointer) { if (f->y - ns < 8) ns = fmaxf(0, f->y - 40); else if (f->y + f->h - ns > L.VH - 8) ns = fminf(maxScroll, f->y + f->h - L.VH + 40); }
+	if (f && vs.focus == F_PANEL && !vs.dragScroll && !vs.pointer && !vs.freeScroll) {
+		float ns0 = ns;
+		if (f->y - ns < 8) ns = fmaxf(0, f->y - 40); else if (f->y + f->h - ns > L.VH - 8) ns = fminf(maxScroll, f->y + f->h - L.VH + 40);
+		if (ns != ns0 && ns > 0) for (int i = 0; i < nitems; i++) {
+			const Item *it = &items[i];
+			if (it->y < ns - .5f && it->y + it->h > ns + .5f) {
+				float hide = it->y + it->h + 2;
+				ns = hide <= maxScroll && f->y + f->h - hide <= L.VH - 8 ? hide : it->y;
+				break;
+			}
+		}
+	}
 	vs.scroll = ns;
 }
 static void selection_highlights(Highlight *hl, int *n, int cap) {
@@ -1362,7 +1488,7 @@ void ui_draw(float now) {
 		gfx_scissor(px + 2, py + 6, pw - 4, ph - 12);   /* inside the rim: nothing touches the border */
 		build_panel(P_DRAW);
 		/* content hidden above or below fades out instead of stopping on a hard line */
-		if (vs.scroll > 1) gfx_rect_v(px + 2, py + 6, pw - 12, 18, rgba(29, 25, 22, 250), rgba(29, 25, 22, 0));
+		if (vs.scroll > 1) { gfx_rect(px + 2, py + 6, pw - 12, 6, rgba(29, 25, 22, 252)); gfx_rect_v(px + 2, py + 12, pw - 12, 18, rgba(29, 25, 22, 252), rgba(29, 25, 22, 0)); }
 		if (vs.scroll < vs.contentH - L.VH - 1) gfx_rect_v(px + 2, py + ph - 24, pw - 12, 18, rgba(16, 13, 11, 0), rgba(16, 13, 11, 250));
 		if (vs.contentH > L.VH) { float h = fmaxf(24, ph * L.VH / vs.contentH), y = py + vs.scroll / (vs.contentH - L.VH) * (ph - h); gfx_rrect_v(px + pw - 8, y + 6, 4, h - 12, 2, rgba(184, 129, 42, 170), rgba(184, 129, 42, 170)); }
 		gfx_scissor_off();
